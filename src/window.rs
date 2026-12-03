@@ -419,7 +419,9 @@ pub fn build(app: &adw::Application) {
             }
             s.rows.get(row.index() as usize).cloned().flatten()
         };
-        if let Some(section) = section {
+        // A rescan rebuilds the sidebar and GTK re-emits the selection of the current section; that must not
+        // close the clip that is playing.
+        if let Some(section) = section.filter(|sec| *sec != u.state.borrow().section) {
             u.state.borrow_mut().section = section;
             u.filter.changed(gtk::FilterChange::Different);
             u.update_header();
@@ -1317,7 +1319,7 @@ impl Ui {
         });
     }
 
-    /// Test hooks for headless screenshots: CLIPS_SECTION=<game>, CLIPS_OPEN=<index>,
+    /// Test hooks for headless screenshots: CLIPS_SECTION=<game>, CLIPS_OPEN=<index>, CLIPS_RESCAN=1,
     /// CLIPS_SHOT=<png path> (taken after CLIPS_DELAY seconds, default 6; the app then quits).
     fn debug_hooks(self: &Rc<Self>) {
         let Ok(shot) = std::env::var("CLIPS_SHOT") else { return };
@@ -1334,6 +1336,9 @@ impl Ui {
                 if let Some(c) = u.sorted.item(i).and_downcast::<ClipObject>() {
                     u.open(&c);
                 }
+            }
+            if std::env::var_os("CLIPS_RESCAN").is_some() {
+                u.scan();
             }
             if std::env::var_os("CLIPS_TRIM").is_some() {
                 u.toggle_trim();
