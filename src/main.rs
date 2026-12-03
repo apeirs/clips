@@ -1,5 +1,6 @@
 mod clip;
 mod library;
+mod recorder;
 mod thumb;
 mod window;
 
@@ -47,11 +48,29 @@ gridview.clip-grid > child:hover .thumb {
 .player-video { background: black; }
 .player-info { padding: 16px 26px 20px 26px; }
 .player-title { font-size: 21px; font-weight: 800; }
+.trim-bar { padding: 12px 26px 0 26px; }
+.trim-range { font-feature-settings: "tnum"; font-weight: 600; }
+.replay-status { margin: 6px; padding: 8px 10px; border-radius: 10px; }
+.replay-on { color: #ff453a; }
 .player-meta { font-size: 13px; opacity: 0.6; font-feature-settings: "tnum"; }
 "#;
 
 fn main() -> glib::ExitCode {
+    // Shortcut commands from GNOME: no window, just talk to the recorder and exit.
+    match std::env::args().nth(1).as_deref() {
+        Some("--save") => return glib::ExitCode::from(recorder::save_clip(&library::Store::load().recorder) as u8),
+        Some("--record") => return glib::ExitCode::from(recorder::toggle_record(&library::Store::load().recorder) as u8),
+        Some("--game") => {
+            println!("{}", recorder::running_game().unwrap_or_else(|| "(none)".into()));
+            return glib::ExitCode::SUCCESS;
+        }
+        _ => {}
+    }
     let app = adw::Application::builder().application_id(APP_ID).build();
+    // Headless test runs must not hand over to (or block) a window that is already open.
+    if std::env::var_os("CLIPS_SHOT").is_some() {
+        app.set_flags(gtk::gio::ApplicationFlags::NON_UNIQUE);
+    }
     app.connect_startup(|_| {
         adw::StyleManager::default().set_color_scheme(adw::ColorScheme::PreferDark);
         let css = gtk::CssProvider::new();

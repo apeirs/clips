@@ -17,7 +17,8 @@ const VIDEO_EXT: &[&str] = &["mp4", "mkv", "webm", "mov", "m4v", "avi", "wmv", "
 const GENERIC_DIRS: &[&str] = &[
     "videos", "video", "clips", "replays", "replay", "recordings", "captures", "screencasts",
     "steelseries moments", "gpu screen recorder", "desktop", "capcut exports", "personal",
-    "exported clips", "shared clips", "nvidia", "medal", "outplayed",
+    "exported clips", "shared clips", "nvidia", "medal", "outplayed", "ideapad", "thinkpad", "downloads",
+    "documents", "pictures", "camera roll", "screen recordings",
 ];
 
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
@@ -49,7 +50,22 @@ pub struct Store {
     /// Last window width, height and maximized state.
     #[serde(default)]
     pub window: Option<(i32, i32, bool)>,
+    #[serde(default)]
+    pub recorder: crate::recorder::Recorder,
+    /// Settings version, for one-time upgrades in `load`.
+    #[serde(default)]
+    pub version: u32,
 }
+
+/// Folders that hold clips on this setup; any that exist are added on first run / upgrade.
+const CLIP_FOLDERS: &[&str] = &[
+    "Videos",
+    "Personal/Videos",
+    "Personal/Desktop",
+    "Personal/Documents",
+    "Personal/Downloads (personal files only)",
+];
+const VERSION: u32 = 2;
 
 pub fn data_dir() -> PathBuf {
     gtk::glib::user_data_dir().join("clips")
@@ -73,13 +89,18 @@ impl Store {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        if store.folders.is_empty() {
+        // Version 2 added recording and the old-clip folders. Files written by an older build lack
+        // the version, so this also repairs settings that an old window saved over.
+        if store.version < VERSION {
             let home = gtk::glib::home_dir();
-            store.folders = ["Videos", "Personal/Videos"]
-                .iter()
-                .map(|p| home.join(p))
-                .filter(|p| p.is_dir())
-                .collect();
+            for f in CLIP_FOLDERS.iter().map(|p| home.join(p)).filter(|p| p.is_dir()) {
+                if !store.folders.contains(&f) {
+                    store.folders.push(f);
+                }
+            }
+            store.recorder.enabled = true;
+            store.version = VERSION;
+            store.save();
         }
         store
     }
@@ -233,12 +254,22 @@ pub fn spawn_scan(folders: Vec<PathBuf>, known: HashMap<String, Meta>, tx: async
 static DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(20\d{2})[-_.](\d{2})[-_.](\d{2})(?:[-_ .T]+(?:- )?(\d{2})[-_.:](\d{2})[-_.:](\d{2})(?:\.\d+)?Z?)?").unwrap()
 });
+/// "Moments-clip-from-Aug-12-2023" / "MomentsclipfromMar292025" (SteelSeries shared clips).
+static MONTH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-?(\d{2})-?(20\d{2})").unwrap()
+});
 static COMPACT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(20\d{2})(\d{2})(\d{2})(?:[-_T]?(\d{2})(\d{2})(\d{2}))?").unwrap());
 
 /// Recording time (local) from the file name, as a unix timestamp.
 pub fn date_from_name(stem: &str) -> Option<i64> {
     use chrono::{Local, NaiveDate, TimeZone};
+    if let Some(c) = MONTH_RE.captures(stem) {
+        const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+        let m = MONTHS.iter().position(|m| *m == &c[1])? as u32 + 1;
+        let dt = NaiveDate::from_ymd_opt(c[3].parse().ok()?, m, c[2].parse().ok()?)?.and_hms_opt(12, 0, 0)?;
+        return Local.from_local_datetime(&dt).earliest().map(|d| d.timestamp());
+    }
     let caps = DATE_RE.captures(stem).or_else(|| COMPACT_RE.captures(stem))?;
     let n = |i: usize| caps.get(i).and_then(|m| m.as_str().parse::<u32>().ok());
     let dt = NaiveDate::from_ymd_opt(n(1)? as i32, n(2)?, n(3)?)?.and_hms_opt(n(4).unwrap_or(0), n(5).unwrap_or(0), n(6).unwrap_or(0))?;
@@ -259,6 +290,9 @@ pub fn detect_game(path: &Path, roots: &[PathBuf]) -> Option<String> {
     let lower = stem.to_lowercase();
     if lower.starts_with("roblox") {
         return Some("Roblox".into());
+    }
+    if lower.starts_with("content_warning_") {
+        return Some("Content Warning".into());
     }
     let parent = path.parent()?;
     if roots.iter().any(|r| r == parent) {
@@ -298,6 +332,9 @@ mod tests {
         assert_eq!(date_from_name("robloxapp-20250207-1739088"), Some(at(2025, 2, 7, 17, 39, 8)));
         assert_eq!(date_from_name("2025-01-11 16-31-55"), Some(at(2025, 1, 11, 16, 31, 55)));
         assert_eq!(date_from_name("0329"), None);
+        assert_eq!(date_from_name("Moments-clip-from-Aug-12-2023"), Some(at(2023, 8, 12, 12, 0, 0)));
+        assert_eq!(date_from_name("MomentsclipfromMar292025"), Some(at(2025, 3, 29, 12, 0, 0)));
+        assert_eq!(date_from_name("Clip_2026-12-03_18-01-02"), Some(at(2026, 12, 3, 18, 1, 2)));
     }
 
     #[test]
@@ -311,6 +348,9 @@ mod tests {
         assert_eq!(g("/v/Replay_2026-10-28_22-11-54.mp4"), None);
         assert_eq!(g("/v/Counter-Strike 2/Replay_2026-10-28_22-11-54.mp4").as_deref(), Some("Counter-Strike 2"));
         assert_eq!(g("/v/CapCut exports/0329.mp4"), None);
+        assert_eq!(g("/v/Desktop/content_warning_7a1bf931.webm").as_deref(), Some("Content Warning"));
+        assert_eq!(g("/v/Clips/Fortnite/Clip_2026-12-03_18-01-02.mp4").as_deref(), Some("Fortnite"));
+        assert_eq!(g("/v/Clips/Clip_2026-12-03_18-01-02.mp4"), None);
     }
 
     #[test]
@@ -318,6 +358,8 @@ mod tests {
         assert!(name_is_generic("Fortnite__2024-12-03__15-49-19", Some("Fortnite")));
         assert!(name_is_generic("Grand-Theft-Auto-V__2024-12-03__15-49-19", Some("Grand Theft Auto V")));
         assert!(name_is_generic("Replay_2026-10-28_22-11-54", None));
+        assert!(name_is_generic("Clip_2026-10-28_22-11-54", Some("Fortnite")));
+        assert!(name_is_generic("Recording_2026-10-28_22-11-54_2", None));
         assert!(name_is_generic("robloxapp-20250207-1739088", Some("Roblox")));
         assert!(name_is_generic("Roblox-2025-05-31T20_05_34.934Z", Some("Roblox")));
         assert!(name_is_generic("Desktop 2024.05.30 - 19.36.35.02", None));

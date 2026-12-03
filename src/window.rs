@@ -71,6 +71,8 @@ struct State {
     rows: Vec<Option<Section>>,
     syncing_sidebar: bool,
     current: Option<ClipObject>,
+    /// Trim marks (seconds) for the clip in the player.
+    trim: (f64, f64),
 }
 
 struct Player {
@@ -79,6 +81,9 @@ struct Player {
     title: gtk::Label,
     meta: gtk::Label,
     favorite: gtk::Button,
+    trim_bar: gtk::Revealer,
+    trim_label: gtk::Label,
+    trim_save: gtk::Button,
 }
 
 pub struct Ui {
@@ -100,6 +105,8 @@ pub struct Ui {
     toasts: adw::ToastOverlay,
     player: Player,
     folders_refresh: RefCell<Option<Rc<dyn Fn()>>>,
+    replay_icon: gtk::Image,
+    replay_label: gtk::Label,
 }
 
 fn matches_search(c: &ClipObject, q: &str) -> bool {
@@ -126,6 +133,7 @@ pub fn build(app: &adw::Application) {
         rows: Vec::new(),
         syncing_sidebar: false,
         current: None,
+        trim: (0.0, 0.0),
     }));
 
     // ---- models
@@ -275,8 +283,19 @@ pub fn build(app: &adw::Application) {
     info.add_css_class("player-info");
     info.append(&p_title);
     info.append(&p_meta);
+    let trim_label = gtk::Label::builder().css_classes(["trim-range"]).hexpand(true).build();
+    let trim_save = gtk::Button::builder().label("Save Trimmed Clip").action_name("win.trim-save").css_classes(["suggested-action", "pill"]).build();
+    let trim_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    trim_row.add_css_class("trim-bar");
+    trim_row.append(&gtk::Button::builder().label("Set Start").tooltip_text("Start the clip at the current position (I)").action_name("win.trim-start").css_classes(["pill"]).build());
+    trim_row.append(&trim_label);
+    trim_row.append(&gtk::Button::builder().label("Set End").tooltip_text("End the clip at the current position (O)").action_name("win.trim-end").css_classes(["pill"]).build());
+    trim_row.append(&gtk::Button::builder().label("Cancel").action_name("win.trim").css_classes(["pill", "flat"]).build());
+    trim_row.append(&trim_save);
+    let trim_bar = gtk::Revealer::builder().child(&trim_row).transition_type(gtk::RevealerTransitionType::SlideUp).build();
     let p_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
     p_box.append(&video);
+    p_box.append(&trim_bar);
     p_box.append(&info);
     let btn = |icon: &str, tip: &str, action: &str| gtk::Button::builder().icon_name(icon).tooltip_text(tip).action_name(action).build();
     let p_menu = gio::Menu::new();
@@ -289,6 +308,7 @@ pub fn build(app: &adw::Application) {
     p_header.pack_start(&btn("media-skip-forward-symbolic", "Next Clip (Ctrl+→)", "win.next"));
     p_header.pack_end(&gtk::MenuButton::builder().icon_name("view-more-symbolic").menu_model(&p_menu).build());
     p_header.pack_end(&btn("folder-open-symbolic", "Show in Files", "win.reveal"));
+    p_header.pack_end(&btn("edit-cut-symbolic", "Trim (T)", "win.trim"));
     p_header.pack_end(&btn("edit-copy-symbolic", "Copy File", "win.copy"));
     let favorite = btn("non-starred-symbolic", "Favorite", "win.favorite");
     p_header.pack_end(&favorite);
@@ -297,7 +317,15 @@ pub fn build(app: &adw::Application) {
     p_view.set_content(Some(&p_box));
     let p_page = adw::NavigationPage::builder().child(&p_view).title("Clip").tag("player").build();
     let keys = gtk::ShortcutController::new();
-    for (trigger, action) in [("Escape", "navigation.pop"), ("Delete", "win.trash"), ("Page_Up", "win.prev"), ("Page_Down", "win.next")] {
+    for (trigger, action) in [
+        ("Escape", "navigation.pop"),
+        ("Delete", "win.trash"),
+        ("Page_Up", "win.prev"),
+        ("Page_Down", "win.next"),
+        ("t", "win.trim"),
+        ("i", "win.trim-start"),
+        ("o", "win.trim-end"),
+    ] {
         keys.add_shortcut(gtk::Shortcut::new(gtk::ShortcutTrigger::parse_string(trigger), Some(gtk::NamedAction::new(action))));
     }
     p_page.add_controller(keys);
@@ -313,6 +341,15 @@ pub fn build(app: &adw::Application) {
     let side_view = adw::ToolbarView::new();
     side_view.add_top_bar(&side_header);
     side_view.set_content(Some(&side_scroll));
+    let replay_icon = gtk::Image::from_icon_name("media-record-symbolic");
+    let replay_label = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(pango::EllipsizeMode::End).build();
+    let replay_box = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    replay_box.append(&replay_icon);
+    replay_box.append(&replay_label);
+    replay_box.append(&gtk::Image::from_icon_name("go-next-symbolic"));
+    let replay_btn = gtk::Button::builder().child(&replay_box).action_name("win.recording").css_classes(["flat", "replay-status"]).build();
+    replay_btn.set_tooltip_text(Some("Recording settings"));
+    side_view.add_bottom_bar(&replay_btn);
     let side_page = adw::NavigationPage::builder().child(&side_view).title("Clips").build();
 
     let split = adw::NavigationSplitView::new();
@@ -352,8 +389,10 @@ pub fn build(app: &adw::Application) {
         stack,
         search: search.clone(),
         toasts,
-        player: Player { page: p_page, video, title: p_title, meta: p_meta, favorite },
+        player: Player { page: p_page, video, title: p_title, meta: p_meta, favorite, trim_bar, trim_label, trim_save },
         folders_refresh: RefCell::new(None),
+        replay_icon,
+        replay_label,
     });
 
     // ---- signals
@@ -391,6 +430,7 @@ pub fn build(app: &adw::Application) {
     let u = ui.clone();
     nav.connect_popped(move |_, page| {
         if page == &u.player.page {
+            u.player.trim_bar.set_reveal_child(false);
             u.player.video.set_file(None::<&gio::File>);
             u.state.borrow_mut().current = None;
         }
@@ -416,6 +456,22 @@ pub fn build(app: &adw::Application) {
     ui.update_header();
     window.present();
     ui.scan();
+    // Headless test runs (CLIPS_SHOT) must not start the recorder: it would ask to share the real screen.
+    if std::env::var_os("CLIPS_SHOT").is_none() {
+        let r = ui.state.borrow().store.recorder.clone();
+        if r.enabled {
+            crate::recorder::apply(&r, false);
+        }
+    }
+    ui.refresh_replay_status();
+    let u = Rc::downgrade(&ui);
+    glib::timeout_add_seconds_local(5, move || match u.upgrade() {
+        Some(u) => {
+            u.refresh_replay_status();
+            glib::ControlFlow::Continue
+        }
+        None => glib::ControlFlow::Break,
+    });
     ui.debug_hooks();
 }
 
@@ -441,7 +497,21 @@ impl Ui {
             u.nav.pop_to_tag("library");
             u.search.grab_focus();
         });
-        simple("folders", |u| u.show_folders());
+        simple("folders", |u| u.show_settings(false));
+        simple("recording", |u| {
+            // A stopped recorder (share dialog cancelled, crash) restarts on click; otherwise open settings.
+            let r = u.state.borrow().store.recorder.clone();
+            if r.enabled && !crate::recorder::is_running() {
+                crate::recorder::apply(&r, false);
+                u.refresh_replay_status();
+            } else {
+                u.show_settings(true);
+            }
+        });
+        simple("trim", |u| u.toggle_trim());
+        simple("trim-start", |u| u.mark_trim(true));
+        simple("trim-end", |u| u.mark_trim(false));
+        simple("trim-save", |u| u.save_trim());
         simple("add-folder", |u| u.add_folder(None));
         simple("favorite", |u| u.toggle_favorite());
         simple("copy", |u| u.copy_file());
@@ -738,6 +808,7 @@ impl Ui {
 
     fn open(&self, c: &ClipObject) {
         self.state.borrow_mut().current = Some(c.clone());
+        self.player.trim_bar.set_reveal_child(false);
         self.player.video.set_file(Some(&gio::File::for_path(c.path())));
         self.player.page.set_title(&c.title());
         self.refresh_player();
@@ -885,10 +956,12 @@ impl Ui {
 
     // ---- folders
 
-    fn show_folders(self: &Rc<Self>) {
+    fn show_settings(self: &Rc<Self>, recording: bool) {
         let dialog = adw::PreferencesDialog::new();
-        dialog.set_title("Library Folders");
-        let page = adw::PreferencesPage::new();
+        dialog.set_title("Settings");
+        let rec_page = self.recording_page();
+        dialog.add(&rec_page);
+        let page = adw::PreferencesPage::builder().title("Library").icon_name("folder-videos-symbolic").build();
         let group = adw::PreferencesGroup::builder()
             .title("Folders")
             .description("Clips in these folders and all their subfolders show up in the library. Files are never moved or changed.")
@@ -935,6 +1008,7 @@ impl Ui {
         add.connect_clicked(move |_| u.add_folder(Some(fill.clone())));
         let u = self.clone();
         dialog.connect_closed(move |_| *u.folders_refresh.borrow_mut() = None);
+        dialog.set_visible_page(if recording { rec_page.upcast_ref::<adw::PreferencesPage>() } else { &page });
         dialog.present(Some(&self.window));
     }
 
@@ -961,6 +1035,279 @@ impl Ui {
         );
     }
 
+    // ---- recording
+
+    fn refresh_replay_status(&self) {
+        let r = self.state.borrow().store.recorder.clone();
+        let running = r.enabled && crate::recorder::is_running();
+        let key = gtk::accelerator_parse(&r.save_key).map(|(k, m)| gtk::accelerator_get_label(k, m).to_string()).unwrap_or_default();
+        let text = match (r.enabled, running) {
+            (false, _) => "Instant Replay off".to_string(),
+            (true, true) => format!("Instant Replay · {key}"),
+            (true, false) => "Instant Replay stopped · Start".to_string(),
+        };
+        self.replay_label.set_text(&text);
+        if running {
+            self.replay_icon.add_css_class("replay-on");
+        } else {
+            self.replay_icon.remove_css_class("replay-on");
+        }
+    }
+
+    /// Change the recorder settings, save them and restart the recorder to match.
+    fn update_recorder(self: &Rc<Self>, f: impl FnOnce(&mut crate::recorder::Recorder)) {
+        let r = {
+            let mut s = self.state.borrow_mut();
+            f(&mut s.store.recorder);
+            // Clips must land in a library folder so they show up here.
+            let dir = s.store.recorder.dir.clone();
+            if !s.store.folders.iter().any(|f| dir.starts_with(f)) {
+                s.store.folders.push(dir);
+            }
+            s.store.save();
+            s.store.recorder.clone()
+        };
+        crate::recorder::apply(&r, true);
+        self.refresh_replay_status();
+        let u = Rc::downgrade(self);
+        glib::timeout_add_seconds_local_once(3, move || {
+            if let Some(u) = u.upgrade() {
+                u.refresh_replay_status();
+            }
+        });
+    }
+
+    fn recording_page(self: &Rc<Self>) -> adw::PreferencesPage {
+        let r = self.state.borrow().store.recorder.clone();
+        let page = adw::PreferencesPage::builder().title("Recording").icon_name("media-record-symbolic").build();
+
+        let replay = adw::PreferencesGroup::builder()
+            .title("Instant Replay")
+            .description("Clips keeps the last moments of your screen and sound in memory. Press the shortcut to save them as a clip, filed under the game you're playing. The first time, GNOME asks which screen to share: pick your monitor.")
+            .build();
+        let on = adw::SwitchRow::builder().title("Instant Replay").active(r.enabled).build();
+        let u = self.clone();
+        on.connect_active_notify(move |row| {
+            let v = row.is_active();
+            u.update_recorder(|r| r.enabled = v);
+        });
+        replay.add(&on);
+
+        let combo = |title: &str, labels: &[&str], selected: usize| {
+            adw::ComboRow::builder().title(title).model(&gtk::StringList::new(labels)).selected(selected as u32).build()
+        };
+        const LENGTHS: [u32; 5] = [15, 30, 60, 120, 300];
+        let len = combo("Clip Length", &["15 seconds", "30 seconds", "1 minute", "2 minutes", "5 minutes"], LENGTHS.iter().position(|s| *s == r.seconds).unwrap_or(2));
+        let u = self.clone();
+        len.connect_selected_notify(move |row| {
+            let v = LENGTHS[row.selected() as usize % LENGTHS.len()];
+            u.update_recorder(|r| r.seconds = v);
+        });
+        replay.add(&len);
+        const FPS: [u32; 3] = [30, 60, 120];
+        let fps = combo("Frame Rate", &["30 fps", "60 fps", "120 fps"], FPS.iter().position(|f| *f == r.fps).unwrap_or(1));
+        let u = self.clone();
+        fps.connect_selected_notify(move |row| {
+            let v = FPS[row.selected() as usize % FPS.len()];
+            u.update_recorder(|r| r.fps = v);
+        });
+        replay.add(&fps);
+        const QUALITY: [&str; 4] = ["medium", "high", "very_high", "ultra"];
+        let quality = combo("Quality", &["Medium", "High", "Very High", "Ultra"], QUALITY.iter().position(|q| *q == r.quality).unwrap_or(2));
+        let u = self.clone();
+        quality.connect_selected_notify(move |row| {
+            let v = QUALITY[row.selected() as usize % QUALITY.len()].to_string();
+            u.update_recorder(|r| r.quality = v);
+        });
+        replay.add(&quality);
+        let mic = adw::SwitchRow::builder().title("Record Microphone").subtitle("Game and desktop sound are always recorded").active(r.mic).build();
+        let u = self.clone();
+        mic.connect_active_notify(move |row| {
+            let v = row.is_active();
+            u.update_recorder(|r| r.mic = v);
+        });
+        replay.add(&mic);
+        for w in [len.upcast_ref::<gtk::Widget>(), fps.upcast_ref(), quality.upcast_ref(), mic.upcast_ref()] {
+            on.bind_property("active", w, "sensitive").sync_create().build();
+        }
+        page.add(&replay);
+
+        let keys = adw::PreferencesGroup::builder().title("Shortcuts").description("They work everywhere, also in full-screen games.").build();
+        for (title, record) in [("Save Clip", false), ("Start / Stop Recording", true)] {
+            let accel = if record { r.record_key.clone() } else { r.save_key.clone() };
+            let label = gtk::ShortcutLabel::builder().accelerator(accel.as_str()).valign(gtk::Align::Center).build();
+            let row = adw::ActionRow::builder().title(title).activatable(true).build();
+            row.add_suffix(&label);
+            row.add_suffix(&gtk::Image::from_icon_name("document-edit-symbolic"));
+            let u = self.clone();
+            let title = title.to_string();
+            row.connect_activated(move |_| {
+                let (u2, label) = (u.clone(), label.clone());
+                u.capture_shortcut(&title, move |accel| {
+                    label.set_accelerator(&accel);
+                    u2.update_recorder(|r| if record { r.record_key = accel } else { r.save_key = accel });
+                });
+            });
+            on.bind_property("active", &row, "sensitive").sync_create().build();
+            keys.add(&row);
+        }
+        page.add(&keys);
+
+        let place = adw::PreferencesGroup::builder().title("Saved To").build();
+        let dir_row = adw::ActionRow::builder().title("Clips Folder").subtitle(r.dir.to_string_lossy()).build();
+        let open = gtk::Button::builder().icon_name("folder-open-symbolic").tooltip_text("Open Folder").valign(gtk::Align::Center).css_classes(["flat"]).build();
+        let dir = r.dir.clone();
+        let w = self.window.clone();
+        open.connect_clicked(move |_| {
+            let _ = std::fs::create_dir_all(&dir);
+            gtk::FileLauncher::new(Some(&gio::File::for_path(&dir))).launch(Some(&w), gio::Cancellable::NONE, |_| {});
+        });
+        let change = gtk::Button::builder().label("Change…").valign(gtk::Align::Center).build();
+        let u = self.clone();
+        let row = dir_row.clone();
+        change.connect_clicked(move |_| {
+            let (u2, row) = (u.clone(), row.clone());
+            gtk::FileDialog::builder().title("Save Clips To").modal(true).build().select_folder(Some(&u.window), gio::Cancellable::NONE, move |res| {
+                if let Some(path) = res.ok().and_then(|f| f.path()) {
+                    row.set_subtitle(&path.to_string_lossy());
+                    u2.update_recorder(|r| r.dir = path);
+                    u2.scan();
+                }
+            });
+        });
+        dir_row.add_suffix(&open);
+        dir_row.add_suffix(&change);
+        place.add(&dir_row);
+        page.add(&place);
+        page
+    }
+
+    /// Ask for a key combination; `done` gets it as a GTK accelerator string ("<Alt>F9").
+    fn capture_shortcut(&self, title: &str, done: impl Fn(String) + 'static) {
+        let dialog = adw::AlertDialog::new(Some(title), Some("Press the new shortcut, for example Alt+F9.\nEsc cancels."));
+        dialog.add_response("cancel", "Cancel");
+        dialog.set_close_response("cancel");
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let d = dialog.clone();
+        keys.connect_key_pressed(move |_, key, _, state| {
+            let mods = state & gtk::accelerator_get_default_mod_mask();
+            if key == gdk::Key::Escape && mods.is_empty() {
+                d.close();
+                return glib::Propagation::Stop;
+            }
+            let modifier_only = key.name().is_some_and(|n| ["Shift", "Control", "Alt", "Super", "Meta", "ISO_Level3"].iter().any(|m| n.starts_with(m)));
+            if modifier_only {
+                return glib::Propagation::Proceed;
+            }
+            // Plain letters would fire while typing; require a modifier unless it's a function key.
+            let fkey = key.name().is_some_and(|n| n.starts_with('F') && n[1..].parse::<u8>().is_ok());
+            if mods.is_empty() && !fkey {
+                return glib::Propagation::Stop;
+            }
+            done(gtk::accelerator_name(key.to_lower(), mods).to_string());
+            d.close();
+            glib::Propagation::Stop
+        });
+        dialog.add_controller(keys);
+        dialog.present(Some(&self.window));
+    }
+
+    // ---- trim
+
+    fn position(&self) -> f64 {
+        self.player.video.media_stream().map_or(0.0, |m| m.timestamp() as f64 / 1e6)
+    }
+
+    fn update_trim_label(&self) {
+        let (a, b) = self.state.borrow().trim;
+        let fmt = |t: f64| format!("{}.{}", clip::format_duration(t.floor()), ((t.fract() * 10.0) as u32).min(9));
+        self.player.trim_label.set_text(&format!("{}  →  {}   ·   {:.1} s", fmt(a), fmt(b), (b - a).max(0.0)));
+        self.player.trim_save.set_sensitive(b - a >= 0.5);
+    }
+
+    fn toggle_trim(&self) {
+        let Some(c) = self.current() else { return };
+        let show = !self.player.trim_bar.reveals_child();
+        if show {
+            self.state.borrow_mut().trim = (0.0, c.duration());
+            self.update_trim_label();
+        }
+        self.player.trim_bar.set_reveal_child(show);
+    }
+
+    fn mark_trim(&self, start: bool) {
+        if self.current().is_none() {
+            return;
+        }
+        if !self.player.trim_bar.reveals_child() {
+            self.toggle_trim();
+        }
+        let t = self.position();
+        {
+            let mut s = self.state.borrow_mut();
+            if start {
+                s.trim.0 = t;
+                s.trim.1 = s.trim.1.max(t);
+            } else {
+                s.trim.1 = t;
+                s.trim.0 = s.trim.0.min(t);
+            }
+        }
+        self.update_trim_label();
+    }
+
+    fn save_trim(self: &Rc<Self>) {
+        let Some(c) = self.current() else { return };
+        let (a, b) = self.state.borrow().trim;
+        let src = PathBuf::from(c.path());
+        let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let base = crate::clip::strip_trim_suffix(&stem).to_string();
+        let dir = src.parent().map(Path::to_path_buf).unwrap_or_default();
+        let mut out = dir.join(format!("{base} (trim).mp4"));
+        let mut n = 2;
+        while out.exists() {
+            out = dir.join(format!("{base} (trim {n}).mp4"));
+            n += 1;
+        }
+        self.player.trim_save.set_sensitive(false);
+        self.player.trim_save.set_label("Saving…");
+        let (tx, rx) = async_channel::bounded(1);
+        let dest = out.clone();
+        std::thread::spawn(move || {
+            let ok = std::process::Command::new("nice")
+                .args(["-n", "10", "ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", &format!("{a:.3}"), "-i"])
+                .arg(&src)
+                .args(["-t", &format!("{:.3}", b - a), "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "18"])
+                .args(["-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"])
+                .arg(&dest)
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok {
+                // Keep the original's date so the trim sorts next to it.
+                if let Ok(t) = std::fs::metadata(&src).and_then(|m| m.modified()) {
+                    let _ = std::fs::File::options().write(true).open(&dest).and_then(|f| f.set_modified(t));
+                }
+            } else {
+                let _ = std::fs::remove_file(&dest);
+            }
+            let _ = tx.send_blocking(ok);
+        });
+        let u = self.clone();
+        glib::spawn_future_local(async move {
+            let ok = rx.recv().await.unwrap_or(false);
+            u.player.trim_save.set_label("Save Trimmed Clip");
+            u.player.trim_save.set_sensitive(true);
+            if ok {
+                u.player.trim_bar.set_reveal_child(false);
+                u.toast(&format!("Saved {}", out.file_name().unwrap_or_default().to_string_lossy()));
+                u.scan();
+            } else {
+                u.toast("Couldn't save the trimmed clip");
+            }
+        });
+    }
+
     /// Test hooks for headless screenshots: CLIPS_SECTION=<game>, CLIPS_OPEN=<index>,
     /// CLIPS_SHOT=<png path> (taken after CLIPS_DELAY seconds, default 6; the app then quits).
     fn debug_hooks(self: &Rc<Self>) {
@@ -978,6 +1325,12 @@ impl Ui {
                 if let Some(c) = u.sorted.item(i).and_downcast::<ClipObject>() {
                     u.open(&c);
                 }
+            }
+            if std::env::var_os("CLIPS_TRIM").is_some() {
+                u.toggle_trim();
+            }
+            if std::env::var_os("CLIPS_SETTINGS").is_some() {
+                u.show_settings(true);
             }
             let u2 = u.clone();
             glib::timeout_add_seconds_local_once(3, move || {

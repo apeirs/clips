@@ -91,7 +91,9 @@ impl ClipObject {
     pub fn update(&self, meta: &Meta, roots: &[PathBuf]) {
         let path = self.path();
         let p = Path::new(&path);
-        let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let full = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let stem = strip_trim_suffix(&full).to_string();
+        let trimmed = stem.len() != full.len();
         let game = meta.game.clone().or_else(|| library::detect_game(p, roots));
         let date = library::date_from_name(&stem).unwrap_or(meta.mtime);
         let generic = library::name_is_generic(&stem, game.as_deref());
@@ -101,6 +103,7 @@ impl ClipObject {
             (Some(g), false) => (stem.clone(), format!("{g} · {}", format_day(date))),
             (None, false) => (stem.clone(), format_day(date)),
         };
+        let title = if trimmed { format!("{title} (Trimmed)") } else { title };
         self.set_title(title);
         self.set_subtitle(subtitle);
         self.set_game(game.unwrap_or_default());
@@ -123,8 +126,19 @@ fn folder_label(p: &Path) -> String {
     if stem.starts_with("DESKTOPCAPTURE") || stem.starts_with("Desktop ") {
         return "Desktop Capture".into();
     }
-    if stem.starts_with("Replay_") {
+    if stem.starts_with("Recording_") {
+        return "Recording".into();
+    }
+    if stem.starts_with("Replay_") || stem.starts_with("Clip_") {
         return "Instant Replay".into();
     }
     p.parent().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// "Name (trim)" / "Name (trim 2)" -> "Name": trims made in the player keep the original's name.
+pub fn strip_trim_suffix(stem: &str) -> &str {
+    match stem.rfind(" (trim") {
+        Some(i) if stem.ends_with(')') => &stem[..i],
+        _ => stem,
+    }
 }
