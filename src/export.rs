@@ -791,7 +791,11 @@ pub fn dialog(parent: &impl IsA<gtk::Widget>, job: Job, name: String, settings: 
             speed_row.set_visible(f.has_video() && f != Format::Gif);
             // Keep the file name's extension in step with the format.
             let text = name_row.text().to_string();
-            let stem = Path::new(&text).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or(text.clone());
+            // Only a real export extension is swapped; "20.53" in a time stays.
+            let stem = match text.rsplit_once('.') {
+                Some((stem, ext)) if FORMATS.iter().any(|f| f.0.ext() == ext) => stem.to_string(),
+                _ => text.clone(),
+            };
             let want = format!("{stem}.{}", f.ext());
             if want != text {
                 name_row.set_text(&want);
@@ -862,7 +866,7 @@ pub fn dialog(parent: &impl IsA<gtk::Widget>, job: Job, name: String, settings: 
             file = format!("Clip.{}", s.format().ext());
         }
         let mut out = dir.join(&file);
-        let stem = Path::new(&file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let stem = file.strip_suffix(&format!(".{}", s.format().ext())).unwrap_or(&file).to_string();
         let mut n = 2;
         while out.exists() {
             out = dir.join(format!("{stem} {n}.{}", s.format().ext()));
