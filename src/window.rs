@@ -1352,8 +1352,8 @@ impl Ui {
         let game = c.game();
         let name = if game.is_empty() || title.contains(&game) { title } else { format!("{game} {title}") };
         let name = name.replace(':', ".").replace([',', '/', '\\'], "").replace("  ", " ");
+        self.editor.open(&[PathBuf::from(c.path())], &name, &game);
         self.state.borrow_mut().edit_game = game;
-        self.editor.open(&[PathBuf::from(c.path())], &name);
         self.nav.push(&self.editor.page);
         if export {
             self.editor.export();
@@ -1387,7 +1387,7 @@ impl Ui {
             if let Some(file) = std::env::var_os("CLIPS_EDIT_FILE") {
                 let path = PathBuf::from(file);
                 let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                u.editor.open(&[path], &stem);
+                u.editor.open(&[path], &stem, &std::env::var("CLIPS_EDIT_GAME").unwrap_or_default());
                 u.nav.push(&u.editor.page);
                 if std::env::var_os("CLIPS_EXPORT").is_some() {
                     u.editor.export();

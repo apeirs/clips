@@ -86,6 +86,8 @@ pub struct Editor {
     /// Seconds the timeline width stands for, kept after a trim so trimming never zooms the timeline;
     /// 0 = fit (reset by splits, deletes, joins, undo).
     span: Cell<f64>,
+    /// The game of the clip being edited ("" if unknown), to name its game sound track.
+    game: RefCell<String>,
     name: RefCell<String>,
     settings: Rc<RefCell<export::Settings>>,
     save_settings: Rc<dyn Fn()>,
@@ -231,6 +233,7 @@ impl Editor {
             frames: tx,
             drag: RefCell::new(None),
             span: Cell::new(0.0),
+            game: RefCell::new(String::new()),
             name: RefCell::new(String::new()),
             settings,
             save_settings,
@@ -273,8 +276,9 @@ impl Editor {
     // ---- loading
 
     /// Start editing `paths` joined in order; `name` seeds the export file name.
-    pub fn open(self: &Rc<Self>, paths: &[PathBuf], name: &str) {
+    pub fn open(self: &Rc<Self>, paths: &[PathBuf], name: &str, game: &str) {
         self.stop();
+        *self.game.borrow_mut() = game.to_string();
         self.sources.borrow_mut().clear();
         self.strips.borrow_mut().clear();
         self.segs.borrow_mut().clear();
@@ -358,19 +362,24 @@ impl Editor {
                 .iter()
                 .filter(|s| s.audio > i)
                 .find_map(|s| crate::recorder::track_names(&s.path).get(i).cloned().filter(|n| !n.is_empty()))
-                .or_else(|| sources.iter().find_map(|s| s.audio_names.get(i).cloned().filter(|n| !n.is_empty())))
-                .unwrap_or_else(|| if n == 1 { "All Sound".into() } else { format!("Track {}", i + 1) });
+                .or_else(|| sources.iter().find_map(|s| s.audio_tags.get(i).and_then(|t| crate::recorder::track_label(t, &self.game.borrow()))))
+                .unwrap_or_else(|| if n == 1 { self.game_or_desktop() } else { format!("Track {}", i + 1) });
             tracks.push(Track { name, volume: 1.0, muted: false });
         }
         *self.mix.lock().unwrap() = tracks.iter().map(|t| (t.volume, t.muted)).collect();
         // One combined track (older clips): say why there is nothing to set apart.
-        let combined = n == 1 && tracks[0].name != "Microphone" && sources.iter().all(|s| s.audio <= 1);
+        let combined = n == 1 && tracks[0].name != "Microphone" && sources.iter().all(|s| s.audio <= 1 && crate::recorder::track_names(&s.path).is_empty());
         self.mixer_hint.set_visible(combined);
         drop(tracks);
         drop(sources);
         if old != n || n == 0 {
             self.rebuild_mixer();
         }
+    }
+
+    fn game_or_desktop(&self) -> String {
+        let g = self.game.borrow();
+        if g.is_empty() { "Desktop".into() } else { g.clone() }
     }
 
     fn rebuild_mixer(self: &Rc<Self>) {
@@ -387,7 +396,7 @@ impl Editor {
             let icon = |m: bool| if m { "audio-volume-muted-symbolic" } else { "audio-volume-high-symbolic" };
             mute.set_icon_name(icon(t.muted));
             mute.set_tooltip_text(Some(if t.muted { "Unmute" } else { "Mute" }));
-            let label = gtk::Label::builder().label(&t.name).xalign(0.0).width_chars(16).max_width_chars(16).ellipsize(pango::EllipsizeMode::End).build();
+            let label = gtk::Label::builder().label(&t.name).tooltip_text(&t.name).xalign(0.0).width_chars(20).max_width_chars(20).ellipsize(pango::EllipsizeMode::End).build();
             let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 200.0, 1.0);
             scale.set_value(t.volume * 100.0);
             scale.set_hexpand(true);

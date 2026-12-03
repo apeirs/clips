@@ -70,51 +70,78 @@ fn unit_path() -> PathBuf {
     gtk::glib::user_config_dir().join("systemd/user").join(UNIT)
 }
 
-/// Friendly name for an app audio stream.
+/// The application behind an audio stream name.
 pub fn app_label(app: &str) -> String {
     match app {
-        "WEBRTC VoiceEngine" => "Voice Chat".into(),
+        "WEBRTC VoiceEngine" => "Discord".into(),
         a => a.strip_prefix("PipeWire ALSA [").and_then(|a| a.strip_suffix(']')).unwrap_or(a).to_string(),
     }
 }
 
-/// A friendly name for an audio track from its title or handler tag (GPU Screen Recorder, SteelSeries,
-/// Discord and others), or None when the tag says nothing useful.
-pub fn track_label(tag: &str) -> Option<String> {
+/// Name an audio track after the application it came from, from its title or handler tag (GPU Screen
+/// Recorder, SteelSeries, Discord and others). Desktop or game sound is named after `game`, the clip's game.
+/// None when the tag says nothing useful.
+pub fn track_label(tag: &str, game: &str) -> Option<String> {
+    let game = if game.is_empty() { "Desktop" } else { game };
     let tag = tag.trim().trim_matches('"');
     if let Some(list) = tag.strip_prefix("Devices: ") {
-        let parts: Vec<&str> = list.split(", ").collect();
-        return Some(match parts[..] {
-            ["Default output"] => "Game & Desktop".into(),
-            ["Default input"] => "Microphone".into(),
-            ["Default output", "Default input"] | ["Default input", "Default output"] => "Desktop & Microphone".into(),
-            _ => list.into(),
-        });
+        return Some(list.split(", ").map(|d| match d { "Default output" => game, "Default input" => "Microphone", d => d }).collect::<Vec<_>>().join(" + "));
     }
     if tag.starts_with("All applications except: ") {
-        return Some("Game & Desktop".into());
+        return Some(game.into());
     }
     if let Some(list) = tag.strip_prefix("Applications: ") {
-        return Some(list.split(", ").map(app_label).collect::<Vec<_>>().join(", "));
+        return Some(list.split(", ").map(app_label).collect::<Vec<_>>().join(" + "));
     }
     // Discord clips: "<user id>:voice" and so on.
-    if let Some((_, kind)) = tag.split_once(':').filter(|(id, _)| id.chars().all(|c| c.is_ascii_digit())) {
-        return Some(match kind { "all" => "Everything", "voice" => "Voice Chat", "application" => "Game", k => k }.into());
+    if let Some((_, kind)) = tag.split_once(':').filter(|(id, _)| !id.is_empty() && id.chars().all(|c| c.is_ascii_digit())) {
+        return Some(match kind { "all" => format!("{game} + Discord"), "voice" => "Discord".into(), "application" => game.into(), k => k.into() });
     }
     let low = tag.to_lowercase();
     if tag.is_empty() || low.contains("handle") || low.contains("media") || low == "simple_aac" || low == "stereo" {
         return None;
     }
-    Some(match tag { "Mic" => "Microphone", "Chat" => "Voice Chat", t => t }.into())
+    // SteelSeries Sonar channels.
+    Some(match tag { "Game" => game, "Mic" => "Microphone", "Chat" => "Discord", t => t }.into())
+}
+
+/// Apps whose sound is playing right now (PipeWire output streams that are running), named for people.
+/// Wine/Proton streams carry the game's name instead of "wine64-preloader" and the like.
+pub fn playing_apps(game: Option<&str>) -> Vec<String> {
+    let Ok(out) = Command::new("pw-dump").output() else { return vec![] };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else { return vec![] };
+    let mut apps: Vec<String> = vec![];
+    for o in v.as_array().into_iter().flatten() {
+        let props = &o["info"]["props"];
+        if props["media.class"] != "Stream/Output/Audio" || o["info"]["state"] != "running" {
+            continue;
+        }
+        let raw = props["application.name"].as_str().or(props["node.name"].as_str()).unwrap_or_default();
+        let bin = props["application.process.binary"].as_str().unwrap_or_default().to_lowercase();
+        let wine = bin.contains("wine") || bin.ends_with(".exe") || raw.to_lowercase().ends_with(".exe") || raw.to_lowercase().contains("wine");
+        let name = match (wine, game) {
+            (true, Some(g)) => g.to_string(),
+            _ => app_label(raw),
+        };
+        if !name.is_empty() && name != "clips" && !apps.contains(&name) {
+            apps.push(name);
+        }
+    }
+    // The game first.
+    if let Some(i) = game.and_then(|g| apps.iter().position(|a| a == g)) {
+        let g = apps.remove(i);
+        apps.insert(0, g);
+    }
+    apps
 }
 
 /// One GPU Screen Recorder audio source per track, with the track's name: everything else, each
 /// separated app, then the microphone. Separate tracks let the editor mute or mix them later.
 pub fn audio_tracks(r: &Recorder) -> Vec<(String, String)> {
     let mut tracks = vec![if r.apart.is_empty() {
-        ("default_output".to_string(), "Game & Desktop".to_string())
+        ("default_output".to_string(), "Desktop".to_string())
     } else {
-        (r.apart.iter().map(|a| format!("app-inverse:{a}")).collect::<Vec<_>>().join("|"), "Game & Desktop".to_string())
+        (r.apart.iter().map(|a| format!("app-inverse:{a}")).collect::<Vec<_>>().join("|"), "Desktop".to_string())
     }];
     tracks.extend(r.apart.iter().map(|a| (format!("app:{a}"), app_label(a))));
     if r.mic {
@@ -281,7 +308,12 @@ fn file_clip(r: &Recorder, saved: &str, kind: &str) -> (PathBuf, Option<String>)
         Ok(()) => dest,
         Err(_) => PathBuf::from(saved),
     };
-    set_track_names(&dest, &audio_tracks(r).into_iter().map(|(_, name)| name).collect::<Vec<_>>());
+    // Name each track after the apps it came from: the separated apps by name, the rest after what is playing.
+    let mut names: Vec<String> = audio_tracks(r).into_iter().map(|(_, name)| name).collect();
+    let apart: Vec<String> = r.apart.iter().map(|a| app_label(a)).collect();
+    let others: Vec<String> = playing_apps(game.as_deref()).into_iter().filter(|a| !apart.contains(a)).collect();
+    names[0] = if others.is_empty() { game.clone().unwrap_or_else(|| "Desktop".into()) } else { others.join(" + ") };
+    set_track_names(&dest, &names);
     (dest, game)
 }
 
@@ -550,17 +582,20 @@ mod tests {
 
     #[test]
     fn track_labels() {
-        let l = |t| track_label(t);
-        assert_eq!(l("Devices: Default output").as_deref(), Some("Game & Desktop"));
+        let l = |t| track_label(t, "osu!");
+        assert_eq!(l("Devices: Default output").as_deref(), Some("osu!"));
+        assert_eq!(track_label("Devices: Default output", "").as_deref(), Some("Desktop"));
         assert_eq!(l("Devices: Default input").as_deref(), Some("Microphone"));
-        assert_eq!(l("\"Devices: Default output, Default input\"").as_deref(), Some("Desktop & Microphone"));
-        assert_eq!(l("Applications: WEBRTC VoiceEngine").as_deref(), Some("Voice Chat"));
-        assert_eq!(l("All applications except: WEBRTC VoiceEngine").as_deref(), Some("Game & Desktop"));
-        assert_eq!(l("441581874440306698:voice").as_deref(), Some("Voice Chat"));
-        assert_eq!(l("0:all").as_deref(), Some("Everything"));
+        assert_eq!(l("\"Devices: Default output, Default input\"").as_deref(), Some("osu! + Microphone"));
+        assert_eq!(l("Applications: WEBRTC VoiceEngine").as_deref(), Some("Discord"));
+        assert_eq!(l("Applications: PipeWire ALSA [osu!], Firefox").as_deref(), Some("osu! + Firefox"));
+        assert_eq!(l("All applications except: WEBRTC VoiceEngine").as_deref(), Some("osu!"));
+        assert_eq!(l("441581874440306698:voice").as_deref(), Some("Discord"));
+        assert_eq!(l("441581874440306698:application").as_deref(), Some("osu!"));
+        assert_eq!(l("0:all").as_deref(), Some("osu! + Discord"));
         assert_eq!(l("Mic").as_deref(), Some("Microphone"));
-        assert_eq!(l("Chat").as_deref(), Some("Voice Chat"));
-        assert_eq!(l("Game").as_deref(), Some("Game"));
+        assert_eq!(l("Chat").as_deref(), Some("Discord"));
+        assert_eq!(l("Game").as_deref(), Some("osu!"));
         for generic in ["SoundHandler", "SoundHandle", "Core Media Audio", "ISO Media file produced by Google Inc.", "Bento4 Sound Handler", "OBS Audio Handler", "simple_aac", ""] {
             assert_eq!(l(generic), None, "{generic}");
         }

@@ -10,8 +10,9 @@ A native GTK4 / libadwaita clip library, instant-replay recorder and clip editor
   under the game that is running. A second key starts and stops a full recording. Shortcuts can be a single key
   (`F9`) or a combination (`Alt+F9`) and work in full-screen games (GNOME custom shortcuts).
 - **Separate audio tracks**: game and desktop sound, Discord voice chat, your microphone, and any other app you
-  pick are each recorded on their own track, so you can mute them or change their volume later. Tracks in other
-  clips are named from the file too (SteelSeries Game / Chat / Mic, Discord clips, GPU Screen Recorder).
+  pick are each recorded on their own track, so you can mute them or change their volume later. Every track is
+  named after the app it came from ("osu!", "Discord", "Microphone"): new clips from what was playing when you
+  saved, other clips from their tags (SteelSeries, Discord, GPU Screen Recorder) and the clip's game.
 - **Editor**: split a clip into pieces, trim pieces with handles (cut-off footage stays visible, dimmed, so you
   can drag it back in), delete or reorder them, join other clips onto
   the end (button or drag and drop), and mix the audio tracks with live preview. Undo and redo for every cut.

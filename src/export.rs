@@ -23,8 +23,8 @@ pub struct Source {
     pub audio: usize,
     /// MP4 track ids of the audio streams, in order (to match GStreamer pads to tracks).
     pub audio_ids: Vec<u32>,
-    /// Names for the audio streams from their tags ("" when the file says nothing useful).
-    pub audio_names: Vec<String>,
+    /// The audio streams' title (else handler) tags, for naming tracks.
+    pub audio_tags: Vec<String>,
 }
 
 /// A piece of a source, in source seconds.
@@ -493,9 +493,9 @@ pub fn probe(path: &Path) -> Option<Source> {
         fps: rate.unwrap_or(60.0).min(240.0),
         audio: audio.len(),
         audio_ids: audio.iter().filter_map(|s| s["id"].as_str().and_then(|i| u32::from_str_radix(i.trim_start_matches("0x"), 16).ok())).collect(),
-        audio_names: audio
+        audio_tags: audio
             .iter()
-            .map(|s| ["title", "handler_name"].iter().find_map(|k| s["tags"][k].as_str().and_then(crate::recorder::track_label)).unwrap_or_default())
+            .map(|s| ["title", "handler_name"].iter().find_map(|k| s["tags"][k].as_str().filter(|t| !t.trim().is_empty())).unwrap_or_default().to_string())
             .collect(),
     })
 }
@@ -959,7 +959,7 @@ mod tests {
     use super::*;
 
     fn job() -> Job {
-        let src = |p: &str, audio| Source { path: p.into(), duration: 60.0, width: 1920, height: 1080, fps: 60.0, audio, audio_ids: vec![], audio_names: vec![] };
+        let src = |p: &str, audio| Source { path: p.into(), duration: 60.0, width: 1920, height: 1080, fps: 60.0, audio, audio_ids: vec![], audio_tags: vec![] };
         Job {
             sources: vec![src("/a.mp4", 2), src("/b.mp4", 1)],
             segments: vec![Segment { src: 0, start: 1.0, end: 5.0 }, Segment { src: 1, start: 10.0, end: 16.0 }],
