@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Clips
+GenericName=Clip Library
+Comment=Browse, sort and play all your game clips
+Exec=clips
+Icon=org.local.Clips
+Terminal=false
+Categories=AudioVideo;Video;Player;
+Keywords=clips;replay;recordings;videos;games;
+StartupNotify=true
+DBusActivatable=false

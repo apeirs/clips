@@ -1,0 +1,70 @@
+mod clip;
+mod library;
+mod thumb;
+mod window;
+
+use adw::prelude::*;
+use gtk::{gdk, glib};
+
+const APP_ID: &str = "org.local.Clips";
+
+const CSS: &str = r#"
+.page-header { padding: 22px 30px 6px 30px; }
+.page-title { font-size: 30px; font-weight: 800; letter-spacing: -0.4px; }
+.page-stats { font-size: 13px; opacity: 0.55; font-feature-settings: "tnum"; }
+
+gridview.clip-grid { background: transparent; padding: 4px 20px 28px 20px; }
+gridview.clip-grid > child {
+    padding: 10px; border-radius: 18px; background: transparent;
+    transition: background 200ms ease;
+}
+gridview.clip-grid > child:hover { background: alpha(currentColor, 0.045); }
+gridview.clip-grid > child:focus-visible { outline: 2px solid var(--accent-color); outline-offset: -2px; }
+
+.thumb {
+    border-radius: 12px;
+    background: alpha(currentColor, 0.07);
+    box-shadow: 0 1px 2px alpha(black, 0.25), 0 6px 16px alpha(black, 0.16);
+    transition: box-shadow 220ms ease, transform 220ms ease;
+}
+gridview.clip-grid > child:hover .thumb {
+    transform: translateY(-2px);
+    box-shadow: 0 2px 4px alpha(black, 0.3), 0 14px 30px alpha(black, 0.34);
+}
+.badge {
+    background: alpha(black, 0.62); color: white; border-radius: 7px;
+    padding: 2px 7px; font-size: 11px; font-weight: 700; font-feature-settings: "tnum";
+}
+.fav-star { color: #ffcc00; -gtk-icon-shadow: 0 1px 3px alpha(black, 0.6); }
+.card-title { font-weight: 600; font-size: 14px; margin-top: 10px; }
+.card-sub { font-size: 12.5px; opacity: 0.58; margin-top: 1px; }
+
+.navigation-sidebar row { min-height: 34px; border-radius: 8px; }
+.sidebar-heading { font-size: 12px; font-weight: 700; opacity: 0.5; margin: 16px 8px 4px 8px; }
+.count { font-size: 12px; opacity: 0.45; font-feature-settings: "tnum"; }
+.indexing { font-size: 12px; opacity: 0.6; font-feature-settings: "tnum"; }
+
+.player-video { background: black; }
+.player-info { padding: 16px 26px 20px 26px; }
+.player-title { font-size: 21px; font-weight: 800; }
+.player-meta { font-size: 13px; opacity: 0.6; font-feature-settings: "tnum"; }
+"#;
+
+fn main() -> glib::ExitCode {
+    let app = adw::Application::builder().application_id(APP_ID).build();
+    app.connect_startup(|_| {
+        adw::StyleManager::default().set_color_scheme(adw::ColorScheme::PreferDark);
+        let css = gtk::CssProvider::new();
+        css.load_from_string(CSS);
+        gtk::style_context_add_provider_for_display(
+            &gdk::Display::default().expect("display"),
+            &css,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    });
+    app.connect_activate(|app| match app.active_window() {
+        Some(w) => w.present(),
+        None => window::build(app),
+    });
+    app.run_with_args::<&str>(&[])
+}
