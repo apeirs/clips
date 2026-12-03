@@ -25,6 +25,8 @@ pub struct Recorder {
     /// GPU Screen Recorder quality: medium, high, very_high, ultra.
     pub quality: String,
     pub mic: bool,
+    /// Apps recorded on their own audio track (names from `--list-application-audio`), e.g. Discord voice.
+    pub apart: Vec<String>,
     pub save_key: String,
     pub record_key: String,
     pub dir: PathBuf,
@@ -38,6 +40,7 @@ impl Default for Recorder {
             fps: 60,
             quality: "very_high".into(),
             mic: false,
+            apart: Vec::new(),
             save_key: "<Alt>F9".into(),
             record_key: "<Alt>F11".into(),
             dir: gtk::glib::home_dir().join("Videos").join("Clips"),
@@ -66,8 +69,61 @@ fn unit_path() -> PathBuf {
     gtk::glib::user_config_dir().join("systemd/user").join(UNIT)
 }
 
+/// Friendly name for an app audio stream.
+pub fn app_label(app: &str) -> String {
+    match app {
+        "WEBRTC VoiceEngine" => "Voice Chat".into(),
+        a => a.strip_prefix("PipeWire ALSA [").and_then(|a| a.strip_suffix(']')).unwrap_or(a).to_string(),
+    }
+}
+
+/// One GPU Screen Recorder audio source per track, with the track's name: everything else, each
+/// separated app, then the microphone. Separate tracks let the editor mute or mix them later.
+pub fn audio_tracks(r: &Recorder) -> Vec<(String, String)> {
+    let mut tracks = vec![if r.apart.is_empty() {
+        ("default_output".to_string(), "Game & Desktop".to_string())
+    } else {
+        (r.apart.iter().map(|a| format!("app-inverse:{a}")).collect::<Vec<_>>().join("|"), "Game & Desktop".to_string())
+    }];
+    tracks.extend(r.apart.iter().map(|a| (format!("app:{a}"), app_label(a))));
+    if r.mic {
+        tracks.push(("default_input".into(), "Microphone".into()));
+    }
+    tracks
+}
+
+/// Apps that are playing sound right now, as GPU Screen Recorder names them.
+pub fn audio_apps() -> Vec<String> {
+    Command::new("flatpak")
+        .args(["run", "--command=gpu-screen-recorder", GSR_APP, "--list-application-audio"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::trim).filter(|l| !l.is_empty() && *l != "clips").map(String::from).collect())
+        .unwrap_or_default()
+}
+
+/// Track names live in an extended attribute on the clip, so they survive moves and renames.
+const TRACKS_XATTR: &str = "user.clips.tracks";
+
+pub fn set_track_names(path: &Path, names: &[String]) {
+    use std::os::unix::ffi::OsStrExt;
+    let (Ok(p), Ok(k)) = (std::ffi::CString::new(path.as_os_str().as_bytes()), std::ffi::CString::new(TRACKS_XATTR)) else { return };
+    let v = names.join("\n");
+    unsafe { libc::setxattr(p.as_ptr(), k.as_ptr(), v.as_ptr().cast(), v.len(), 0) };
+}
+
+pub fn track_names(path: &Path) -> Vec<String> {
+    use std::os::unix::ffi::OsStrExt;
+    let (Ok(p), Ok(k)) = (std::ffi::CString::new(path.as_os_str().as_bytes()), std::ffi::CString::new(TRACKS_XATTR)) else { return vec![] };
+    let mut buf = vec![0u8; 1024];
+    let n = unsafe { libc::getxattr(p.as_ptr(), k.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    if n <= 0 {
+        return vec![];
+    }
+    String::from_utf8_lossy(&buf[..n as usize]).split('\n').map(String::from).collect()
+}
+
 fn unit_text(r: &Recorder) -> String {
-    let audio = if r.mic { "default_output|default_input" } else { "default_output" };
+    let audio = audio_tracks(r).iter().map(|(src, _)| format!("-a \"{src}\"")).collect::<Vec<_>>().join(" ");
     let token = gtk::glib::user_config_dir().join("clips/portal-token");
     format!(
         "# Written by Clips (~/src/clips); change settings in the app, not here.\n\
@@ -78,9 +134,11 @@ fn unit_text(r: &Recorder) -> String {
          \n\
          [Service]\n\
          ExecStartPre=/usr/bin/mkdir -p \"{buf}\"\n\
-         ExecStart=/usr/bin/flatpak run --command=gpu-screen-recorder {app} -w portal -restore-portal-session yes \
+         ExecStart=/usr/bin/flatpak run --die-with-parent --command=gpu-screen-recorder {app} -w portal -restore-portal-session yes \
          -portal-session-token-filepath \"{token}\" -c mp4 -k h264 -f {fps} -bm cbr -q {kbps} -r {secs} -replay-storage ram \
-         -a \"{audio}\" -o \"{buf}\" -ro \"{buf}\" -ipc \"{sock}\"\n\
+         {audio} -o \"{buf}\" -ro \"{buf}\" -ipc \"{sock}\"\n\
+         # Flatpak runs the recorder in its own scope; make sure the old one is gone before a restart.\n\
+         ExecStopPost=-/usr/bin/pkill -f \"clips-gsr[.]sock\"\n\
          # A refused screen-share dialog exits with an error: don't ask again until the next login.\n\
          Restart=on-abnormal\n\
          RestartSec=5\n\
@@ -188,10 +246,12 @@ fn file_clip(r: &Recorder, saved: &str, kind: &str) -> (PathBuf, Option<String>)
         dest = dir.join(format!("{kind}_{stamp}_{n}.mp4"));
         n += 1;
     }
-    match std::fs::rename(saved, &dest) {
-        Ok(()) => (dest, game),
-        Err(_) => (PathBuf::from(saved), game),
-    }
+    let dest = match std::fs::rename(saved, &dest) {
+        Ok(()) => dest,
+        Err(_) => PathBuf::from(saved),
+    };
+    set_track_names(&dest, &audio_tracks(r).into_iter().map(|(_, name)| name).collect::<Vec<_>>());
+    (dest, game)
 }
 
 fn notify(title: &str, body: &str) {
@@ -346,8 +406,18 @@ fn known_exe(stem: &str) -> Option<&'static str> {
 }
 
 fn steam_app_name(appid: &str) -> Option<String> {
+    // Every Steam library, as listed by Steam itself.
     let home = gtk::glib::home_dir();
-    let libs = [home.join(".local/share/Steam/steamapps"), PathBuf::from("/var/home/Games-Linux/Steam/steamapps")];
+    let mut libs = vec![];
+    for main in [home.join(".steam/steam/steamapps"), home.join(".local/share/Steam/steamapps")] {
+        if let Ok(vdf) = std::fs::read_to_string(main.join("libraryfolders.vdf")) {
+            libs.extend(vdf.lines().filter_map(|l| {
+                let v = l.trim().strip_prefix("\"path\"")?.trim().trim_matches('"');
+                Some(PathBuf::from(v.replace("\\\\", "\\")).join("steamapps"))
+            }));
+        }
+        libs.push(main);
+    }
     for lib in libs {
         let Ok(text) = std::fs::read_to_string(lib.join(format!("appmanifest_{appid}.acf"))) else { continue };
         let name = text.lines().find_map(|l| {
@@ -454,13 +524,13 @@ mod tests {
 
     #[test]
     fn games_from_processes() {
-        let fortnite = r"Z:\var\home\Games-Linux\Games\Fortnite\FortniteGame\Binaries\Win64\FortniteClient-Win64-Shipping.exe";
+        let fortnite = r"Z:\home\user\Games\Fortnite\FortniteGame\Binaries\Win64\FortniteClient-Win64-Shipping.exe";
         assert_eq!(g("wine64-preloader", &[fortnite, "-epicapp=Fortnite"]).as_deref(), Some("Fortnite"));
-        let boot = "/var/home/Games-Linux/Games/Fortnite/FortniteGame/Binaries/Win64/FortniteBootstrapper.exe";
+        let boot = "/home/user/Games/Fortnite/FortniteGame/Binaries/Win64/FortniteBootstrapper.exe";
         assert_eq!(g("wine64-preloader", &["c:\\windows\\system32\\steam.exe", boot]), None);
-        let hk = "/home/a/.local/share/Steam/steamapps/common/Hollow Knight/hollow_knight.exe";
+        let hk = "/home/user/.local/share/Steam/steamapps/common/Hollow Knight/hollow_knight.exe";
         assert_eq!(g("wine64-preloader", &[hk]).as_deref(), Some("Hollow Knight"));
-        let t = "Z:\\home\\a\\.local\\share\\Steam\\steamapps\\common\\Terraria\\Terraria.exe";
+        let t = "Z:\\home\\user\\.local\\share\\Steam\\steamapps\\common\\Terraria\\Terraria.exe";
         assert_eq!(g("wine64-preloader", &[t]).as_deref(), Some("Terraria"));
         assert_eq!(g("sober", &["sober"]).as_deref(), Some("Roblox"));
         assert_eq!(g("java", &["java", "-cp", "x", "net.minecraft.client.main.Main"]).as_deref(), Some("Minecraft"));

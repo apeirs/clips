@@ -1,4 +1,6 @@
 mod clip;
+mod editor;
+mod export;
 mod library;
 mod recorder;
 mod thumb;
@@ -48,8 +50,26 @@ gridview.clip-grid > child:hover .thumb {
 .player-video { background: black; }
 .player-info { padding: 16px 26px 20px 26px; }
 .player-title { font-size: 21px; font-weight: 800; }
-.trim-bar { padding: 12px 26px 0 26px; }
-.trim-range { font-feature-settings: "tnum"; font-weight: 600; }
+.drag-grip {
+    padding: 8px 14px; border-radius: 999px; font-weight: 600; font-size: 13px;
+    background: alpha(currentColor, 0.07); transition: background 150ms ease;
+}
+.drag-grip:hover { background: alpha(currentColor, 0.13); }
+
+.editor-preview { background: black; }
+.transport { padding: 10px 18px 4px 18px; }
+.play-button { min-width: 40px; min-height: 40px; }
+.editor-time { font-weight: 600; font-size: 14px; margin-left: 6px; }
+.timeline { margin: 2px 4px 6px 4px; }
+.mixer { padding: 6px 18px 18px 18px; }
+.mixer-row { padding: 4px 12px; min-height: 44px; }
+.file-chip {
+    padding: 14px 18px; border-radius: 16px; background: alpha(currentColor, 0.07);
+    transition: background 150ms ease;
+}
+.file-chip:hover { background: alpha(currentColor, 0.12); }
+.export-footer { padding: 12px 24px 18px 24px; border-top: 1px solid alpha(currentColor, 0.1); }
+.pill-small { padding: 2px 8px; min-height: 26px; border-radius: 999px; font-feature-settings: "tnum"; }
 .replay-status { margin: 6px; padding: 8px 10px; border-radius: 10px; }
 .replay-on { color: #ff453a; }
 .player-meta { font-size: 13px; opacity: 0.6; font-feature-settings: "tnum"; }
@@ -65,6 +85,10 @@ fn main() -> glib::ExitCode {
             return glib::ExitCode::SUCCESS;
         }
         _ => {}
+    }
+    // The editor's preview runs its own GStreamer pipeline.
+    if let Err(e) = gstreamer::init() {
+        eprintln!("GStreamer: {e}");
     }
     let app = adw::Application::builder().application_id(APP_ID).build();
     // Headless test runs must not hand over to (or block) a window that is already open.

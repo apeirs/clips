@@ -1,6 +1,7 @@
 //! The main window: sidebar (library sections and games), clip grid, and player page.
 
 use crate::clip::{self, ClipObject};
+use crate::editor::Editor;
 use crate::library::{self, Meta, Msg, Store};
 use crate::thumb::Thumb;
 use adw::prelude::*;
@@ -71,8 +72,10 @@ struct State {
     rows: Vec<Option<Section>>,
     syncing_sidebar: bool,
     current: Option<ClipObject>,
-    /// Trim marks (seconds) for the clip in the player.
-    trim: (f64, f64),
+    /// Game of the clip in the editor; exports are filed under it.
+    edit_game: String,
+    /// Games for exported files that the next scan will find.
+    pending_games: HashMap<String, String>,
 }
 
 struct Player {
@@ -81,9 +84,6 @@ struct Player {
     title: gtk::Label,
     meta: gtk::Label,
     favorite: gtk::Button,
-    trim_bar: gtk::Revealer,
-    trim_label: gtk::Label,
-    trim_save: gtk::Button,
 }
 
 pub struct Ui {
@@ -107,6 +107,7 @@ pub struct Ui {
     folders_refresh: RefCell<Option<Rc<dyn Fn()>>>,
     replay_icon: gtk::Image,
     replay_label: gtk::Label,
+    editor: Rc<Editor>,
 }
 
 fn matches_search(c: &ClipObject, q: &str) -> bool {
@@ -133,7 +134,8 @@ pub fn build(app: &adw::Application) {
         rows: Vec::new(),
         syncing_sidebar: false,
         current: None,
-        trim: (0.0, 0.0),
+        edit_game: String::new(),
+        pending_games: HashMap::new(),
     }));
 
     // ---- models
@@ -204,6 +206,9 @@ pub fn build(app: &adw::Application) {
         card.append(&title);
         card.append(&sub);
         item.set_child(Some(&card));
+        // Drag a card into Discord, a chat or a folder to share the file.
+        let li = item.downgrade();
+        crate::export::add_file_drag(&frame, move || li.upgrade()?.item().and_downcast::<ClipObject>().map(|c| PathBuf::from(c.path())));
         let e = item.property_expression("item");
         e.chain_property::<ClipObject>("thumb-file").bind(&picture, "file", gtk::Widget::NONE);
         e.chain_property::<ClipObject>("duration-text").bind(&badge, "label", gtk::Widget::NONE);
@@ -280,25 +285,29 @@ pub fn build(app: &adw::Application) {
     let p_title = gtk::Label::builder().xalign(0.0).css_classes(["player-title"]).ellipsize(pango::EllipsizeMode::End).build();
     let p_meta = gtk::Label::builder().xalign(0.0).css_classes(["player-meta"]).ellipsize(pango::EllipsizeMode::End).build();
     let info = gtk::Box::new(gtk::Orientation::Vertical, 3);
-    info.add_css_class("player-info");
     info.append(&p_title);
     info.append(&p_meta);
-    let trim_label = gtk::Label::builder().css_classes(["trim-range"]).hexpand(true).build();
-    let trim_save = gtk::Button::builder().label("Save Trimmed Clip").action_name("win.trim-save").css_classes(["suggested-action", "pill"]).build();
-    let trim_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    trim_row.add_css_class("trim-bar");
-    trim_row.append(&gtk::Button::builder().label("Set Start").tooltip_text("Start the clip at the current position (I)").action_name("win.trim-start").css_classes(["pill"]).build());
-    trim_row.append(&trim_label);
-    trim_row.append(&gtk::Button::builder().label("Set End").tooltip_text("End the clip at the current position (O)").action_name("win.trim-end").css_classes(["pill"]).build());
-    trim_row.append(&gtk::Button::builder().label("Cancel").action_name("win.trim").css_classes(["pill", "flat"]).build());
-    trim_row.append(&trim_save);
-    let trim_bar = gtk::Revealer::builder().child(&trim_row).transition_type(gtk::RevealerTransitionType::SlideUp).build();
+    info.set_hexpand(true);
+    let grip = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    grip.add_css_class("drag-grip");
+    grip.set_valign(gtk::Align::Center);
+    grip.append(&gtk::Image::from_icon_name("document-send-symbolic"));
+    grip.append(&gtk::Label::new(Some("Drag to Share")));
+    grip.set_tooltip_text(Some("Drag this into Discord, a chat or a folder"));
+    grip.set_cursor_from_name(Some("grab"));
+    let edit_btn = gtk::Button::builder().css_classes(["pill", "suggested-action"]).action_name("win.edit").valign(gtk::Align::Center).tooltip_text("Cut, join, mix and export (E)").build();
+    edit_btn.set_child(Some(&adw::ButtonContent::builder().icon_name("edit-cut-symbolic").label("Edit & Export").build()));
+    let info_row = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+    info_row.add_css_class("player-info");
+    info_row.append(&info);
+    info_row.append(&grip);
+    info_row.append(&edit_btn);
     let p_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
     p_box.append(&video);
-    p_box.append(&trim_bar);
-    p_box.append(&info);
+    p_box.append(&info_row);
     let btn = |icon: &str, tip: &str, action: &str| gtk::Button::builder().icon_name(icon).tooltip_text(tip).action_name(action).build();
     let p_menu = gio::Menu::new();
+    p_menu.append(Some("Export…"), Some("win.export"));
     p_menu.append(Some("Set Game…"), Some("win.set-game"));
     p_menu.append(Some("Open With Default Player"), Some("win.open-external"));
     p_menu.append(Some("Hide / Unhide"), Some("win.hide"));
@@ -308,7 +317,6 @@ pub fn build(app: &adw::Application) {
     p_header.pack_start(&btn("media-skip-forward-symbolic", "Next Clip (Ctrl+→)", "win.next"));
     p_header.pack_end(&gtk::MenuButton::builder().icon_name("view-more-symbolic").menu_model(&p_menu).build());
     p_header.pack_end(&btn("folder-open-symbolic", "Show in Files", "win.reveal"));
-    p_header.pack_end(&btn("edit-cut-symbolic", "Trim (T)", "win.trim"));
     p_header.pack_end(&btn("edit-copy-symbolic", "Copy File", "win.copy"));
     let favorite = btn("non-starred-symbolic", "Favorite", "win.favorite");
     p_header.pack_end(&favorite);
@@ -322,9 +330,8 @@ pub fn build(app: &adw::Application) {
         ("Delete", "win.trash"),
         ("Page_Up", "win.prev"),
         ("Page_Down", "win.next"),
-        ("t", "win.trim"),
-        ("i", "win.trim-start"),
-        ("o", "win.trim-end"),
+        ("e", "win.edit"),
+        ("t", "win.edit"),
     ] {
         keys.add_shortcut(gtk::Shortcut::new(gtk::ShortcutTrigger::parse_string(trigger), Some(gtk::NamedAction::new(action))));
     }
@@ -372,6 +379,30 @@ pub fn build(app: &adw::Application) {
     bp.add_setter(&split, "collapsed", Some(&true.to_value()));
     window.add_breakpoint(bp);
 
+    // The editor remembers export choices in the library file and rescans after an export.
+    let export_settings = Rc::new(RefCell::new(state.borrow().store.export.clone()));
+    let (st, es) = (state.clone(), export_settings.clone());
+    let save_export: Rc<dyn Fn()> = Rc::new(move || {
+        let mut s = st.borrow_mut();
+        s.store.export = es.borrow().clone();
+        s.store.save();
+    });
+    let late: Rc<RefCell<Option<std::rc::Weak<Ui>>>> = Rc::new(RefCell::new(None));
+    let l = late.clone();
+    let on_export: Rc<dyn Fn(PathBuf)> = Rc::new(move |path| {
+        if let Some(u) = l.borrow().as_ref().and_then(|w| w.upgrade()) {
+            {
+                let mut s = u.state.borrow_mut();
+                let game = s.edit_game.clone();
+                if !game.is_empty() {
+                    s.pending_games.insert(path.display().to_string(), game);
+                }
+            }
+            u.scan();
+        }
+    });
+    let editor = Editor::new(export_settings, save_export, on_export);
+
     let ui = Rc::new(Ui {
         state,
         window: window.clone(),
@@ -389,11 +420,16 @@ pub fn build(app: &adw::Application) {
         stack,
         search: search.clone(),
         toasts,
-        player: Player { page: p_page, video, title: p_title, meta: p_meta, favorite, trim_bar, trim_label, trim_save },
+        player: Player { page: p_page, video, title: p_title, meta: p_meta, favorite },
         folders_refresh: RefCell::new(None),
         replay_icon,
         replay_label,
+        editor,
     });
+    *late.borrow_mut() = Some(Rc::downgrade(&ui));
+    // Dragging the grip shares the clip that's open.
+    let u = Rc::downgrade(&ui);
+    crate::export::add_file_drag(&grip, move || u.upgrade()?.current().map(|c| PathBuf::from(c.path())));
 
     // ---- signals
     let u = ui.clone();
@@ -432,7 +468,6 @@ pub fn build(app: &adw::Application) {
     let u = ui.clone();
     nav.connect_popped(move |_, page| {
         if page == &u.player.page {
-            u.player.trim_bar.set_reveal_child(false);
             u.player.video.set_file(None::<&gio::File>);
             u.state.borrow_mut().current = None;
         }
@@ -462,7 +497,8 @@ pub fn build(app: &adw::Application) {
     if std::env::var_os("CLIPS_SHOT").is_none() {
         let r = ui.state.borrow().store.recorder.clone();
         if r.enabled {
-            crate::recorder::apply(&r, false);
+            // Restarts the recorder only if an update changed its command line.
+            crate::recorder::apply(&r, true);
         }
     }
     ui.refresh_replay_status();
@@ -519,10 +555,8 @@ impl Ui {
                 u.show_settings(true);
             }
         });
-        simple("trim", |u| u.toggle_trim());
-        simple("trim-start", |u| u.mark_trim(true));
-        simple("trim-end", |u| u.mark_trim(false));
-        simple("trim-save", |u| u.save_trim());
+        simple("edit", |u| u.edit(false));
+        simple("export", |u| u.edit(true));
         simple("add-folder", |u| u.add_folder(None));
         simple("favorite", |u| u.toggle_favorite());
         simple("copy", |u| u.copy_file());
@@ -662,6 +696,8 @@ impl Ui {
                     m.favorite = old.favorite;
                     m.hidden = old.hidden;
                     m.game = old.game.clone();
+                } else if let Some(g) = s.pending_games.remove(&path) {
+                    m.game = Some(g);
                 }
                 clips.insert(path, m);
             }
@@ -819,7 +855,6 @@ impl Ui {
 
     fn open(&self, c: &ClipObject) {
         self.state.borrow_mut().current = Some(c.clone());
-        self.player.trim_bar.set_reveal_child(false);
         self.player.video.set_file(Some(&gio::File::for_path(c.path())));
         self.player.page.set_title(&c.title());
         self.refresh_player();
@@ -1131,17 +1166,47 @@ impl Ui {
             u.update_recorder(|r| r.quality = v);
         });
         replay.add(&quality);
-        let mic = adw::SwitchRow::builder().title("Record Microphone").subtitle("Game and desktop sound are always recorded").active(r.mic).build();
+        for w in [len.upcast_ref::<gtk::Widget>(), fps.upcast_ref(), quality.upcast_ref()] {
+            on.bind_property("active", w, "sensitive").sync_create().build();
+        }
+        page.add(&replay);
+
+        // Every source gets its own audio track, so the editor can mute it or turn it down.
+        let audio = adw::PreferencesGroup::builder()
+            .title("Audio Tracks")
+            .description("Game and desktop sound is always recorded. Each source below gets its own track, so you can mute it or change its volume when you edit a clip.")
+            .build();
+        let mic = adw::SwitchRow::builder().title("Microphone").subtitle("Your default microphone, on its own track").active(r.mic).build();
         let u = self.clone();
         mic.connect_active_notify(move |row| {
             let v = row.is_active();
             u.update_recorder(|r| r.mic = v);
         });
-        replay.add(&mic);
-        for w in [len.upcast_ref::<gtk::Widget>(), fps.upcast_ref(), quality.upcast_ref(), mic.upcast_ref()] {
+        audio.add(&mic);
+        let apps_row = adw::ActionRow::builder().title("Apps on Their Own Track").build();
+        let describe = |apart: &[String]| {
+            if apart.is_empty() {
+                "None. For example, put Discord voice chat on its own track".to_string()
+            } else {
+                apart.iter().map(|a| crate::recorder::app_label(a)).collect::<Vec<_>>().join(", ")
+            }
+        };
+        apps_row.set_subtitle(&describe(&r.apart));
+        let choose = gtk::Button::builder().label("Choose…").valign(gtk::Align::Center).build();
+        let (u, row) = (self.clone(), apps_row.clone());
+        choose.connect_clicked(move |_| {
+            let (u2, row) = (u.clone(), row.clone());
+            u.choose_apps(move |apart| {
+                row.set_subtitle(&describe(&apart));
+                u2.update_recorder(|r| r.apart = apart);
+            });
+        });
+        apps_row.add_suffix(&choose);
+        audio.add(&apps_row);
+        for w in [mic.upcast_ref::<gtk::Widget>(), apps_row.upcast_ref()] {
             on.bind_property("active", w, "sensitive").sync_create().build();
         }
-        page.add(&replay);
+        page.add(&audio);
 
         let keys = adw::PreferencesGroup::builder().title("Shortcuts").description("They work everywhere, also in full-screen games.").build();
         for (title, record) in [("Save Clip", false), ("Start / Stop Recording", true)] {
@@ -1155,6 +1220,10 @@ impl Ui {
             row.connect_activated(move |_| {
                 let (u2, label) = (u.clone(), label.clone());
                 u.capture_shortcut(&title, move |accel| {
+                    // A plain letter or number also fires while typing anywhere; say so, but allow it.
+                    if gtk::accelerator_parse(&accel).is_some_and(|(k, m)| m.is_empty() && k.to_unicode().is_some_and(|c| c.is_alphanumeric() || c == ' ')) {
+                        u2.toast("Heads-up: this key alone also fires while you type in other apps");
+                    }
                     label.set_accelerator(&accel);
                     u2.update_recorder(|r| if record { r.record_key = accel } else { r.save_key = accel });
                 });
@@ -1193,9 +1262,60 @@ impl Ui {
         page
     }
 
+    /// Pick which apps get their own audio track, from the apps playing sound now plus the current choice.
+    fn choose_apps(self: &Rc<Self>, done: impl Fn(Vec<String>) + 'static) {
+        // Listing apps starts GPU Screen Recorder once; keep the window responsive meanwhile.
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send_blocking(crate::recorder::audio_apps());
+        });
+        let u = self.clone();
+        glib::spawn_future_local(async move {
+            if let Ok(apps) = rx.recv().await {
+                u.show_apps(apps, done);
+            }
+        });
+    }
+
+    fn show_apps(&self, mut apps: Vec<String>, done: impl Fn(Vec<String>) + 'static) {
+        let current = self.state.borrow().store.recorder.apart.clone();
+        for a in &current {
+            if !apps.contains(a) {
+                apps.push(a.clone());
+            }
+        }
+        let dialog = adw::AlertDialog::new(
+            Some("Apps on Their Own Track"),
+            Some("Only apps that are playing sound right now are listed. Start the app (join a voice call for Discord), then open this again."),
+        );
+        let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build();
+        let mut checks = vec![];
+        for a in &apps {
+            let check = gtk::CheckButton::builder().active(current.contains(a)).valign(gtk::Align::Center).build();
+            let row = adw::ActionRow::builder().title(crate::recorder::app_label(a)).subtitle(a.as_str()).activatable_widget(&check).build();
+            row.add_prefix(&check);
+            list.append(&row);
+            checks.push((a.clone(), check));
+        }
+        if apps.is_empty() {
+            list.append(&adw::ActionRow::builder().title("No apps are playing sound").build());
+        }
+        dialog.set_extra_child(Some(&list));
+        dialog.add_responses(&[("cancel", "Cancel"), ("save", "Save")]);
+        dialog.set_response_appearance("save", adw::ResponseAppearance::Suggested);
+        dialog.set_close_response("cancel");
+        dialog.connect_response(Some("save"), move |_, _| {
+            done(checks.iter().filter(|(_, c)| c.is_active()).map(|(a, _)| a.clone()).collect());
+        });
+        dialog.present(Some(&self.window));
+    }
+
     /// Ask for a key combination; `done` gets it as a GTK accelerator string ("<Alt>F9").
     fn capture_shortcut(&self, title: &str, done: impl Fn(String) + 'static) {
-        let dialog = adw::AlertDialog::new(Some(title), Some("Press the new shortcut, for example Alt+F9.\nEsc cancels."));
+        let dialog = adw::AlertDialog::new(
+            Some(title),
+            Some("Press a single key (like F9), or hold Ctrl, Alt, Shift or Super and press a key (like Alt+F9).\nEsc cancels."),
+        );
         dialog.add_response("cancel", "Cancel");
         dialog.set_close_response("cancel");
         let keys = gtk::EventControllerKey::new();
@@ -1211,11 +1331,6 @@ impl Ui {
             if modifier_only {
                 return glib::Propagation::Proceed;
             }
-            // Plain letters would fire while typing; require a modifier unless it's a function key.
-            let fkey = key.name().is_some_and(|n| n.starts_with('F') && n[1..].parse::<u8>().is_ok());
-            if mods.is_empty() && !fkey {
-                return glib::Propagation::Stop;
-            }
             done(gtk::accelerator_name(key.to_lower(), mods).to_string());
             d.close();
             glib::Propagation::Stop
@@ -1224,102 +1339,28 @@ impl Ui {
         dialog.present(Some(&self.window));
     }
 
-    // ---- trim
+    // ---- editor
 
-    fn position(&self) -> f64 {
-        self.player.video.media_stream().map_or(0.0, |m| m.timestamp() as f64 / 1e6)
-    }
-
-    fn update_trim_label(&self) {
-        let (a, b) = self.state.borrow().trim;
-        let fmt = |t: f64| format!("{}.{}", clip::format_duration(t.floor()), ((t.fract() * 10.0) as u32).min(9));
-        self.player.trim_label.set_text(&format!("{}  →  {}   ·   {:.1} s", fmt(a), fmt(b), (b - a).max(0.0)));
-        self.player.trim_save.set_sensitive(b - a >= 0.5);
-    }
-
-    fn toggle_trim(&self) {
+    /// Open the clip in the editor; `export` goes straight to the export dialog.
+    fn edit(self: &Rc<Self>, export: bool) {
         let Some(c) = self.current() else { return };
-        let show = !self.player.trim_bar.reveals_child();
-        if show {
-            self.state.borrow_mut().trim = (0.0, c.duration());
-            self.update_trim_label();
+        if let Some(m) = self.player.video.media_stream() {
+            m.pause();
         }
-        self.player.trim_bar.set_reveal_child(show);
+        // "osu! 3 Dec 2026 18.53" reads better than "Clip_2026-12-03_18-53-12" as an export name.
+        let title = c.title().trim_end_matches(" (Trimmed)").to_string();
+        let game = c.game();
+        let name = if game.is_empty() || title.contains(&game) { title } else { format!("{game} {title}") };
+        let name = name.replace(':', ".").replace([',', '/', '\\'], "").replace("  ", " ");
+        self.state.borrow_mut().edit_game = game;
+        self.editor.open(&[PathBuf::from(c.path())], &name);
+        self.nav.push(&self.editor.page);
+        if export {
+            self.editor.export();
+        }
     }
 
-    fn mark_trim(&self, start: bool) {
-        if self.current().is_none() {
-            return;
-        }
-        if !self.player.trim_bar.reveals_child() {
-            self.toggle_trim();
-        }
-        let t = self.position();
-        {
-            let mut s = self.state.borrow_mut();
-            if start {
-                s.trim.0 = t;
-                s.trim.1 = s.trim.1.max(t);
-            } else {
-                s.trim.1 = t;
-                s.trim.0 = s.trim.0.min(t);
-            }
-        }
-        self.update_trim_label();
-    }
-
-    fn save_trim(self: &Rc<Self>) {
-        let Some(c) = self.current() else { return };
-        let (a, b) = self.state.borrow().trim;
-        let src = PathBuf::from(c.path());
-        let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let base = crate::clip::strip_trim_suffix(&stem).to_string();
-        let dir = src.parent().map(Path::to_path_buf).unwrap_or_default();
-        let mut out = dir.join(format!("{base} (trim).mp4"));
-        let mut n = 2;
-        while out.exists() {
-            out = dir.join(format!("{base} (trim {n}).mp4"));
-            n += 1;
-        }
-        self.player.trim_save.set_sensitive(false);
-        self.player.trim_save.set_label("Saving…");
-        let (tx, rx) = async_channel::bounded(1);
-        let dest = out.clone();
-        std::thread::spawn(move || {
-            let ok = std::process::Command::new("nice")
-                .args(["-n", "10", "ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", &format!("{a:.3}"), "-i"])
-                .arg(&src)
-                .args(["-t", &format!("{:.3}", b - a), "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "18"])
-                .args(["-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"])
-                .arg(&dest)
-                .status()
-                .is_ok_and(|s| s.success());
-            if ok {
-                // Keep the original's date so the trim sorts next to it.
-                if let Ok(t) = std::fs::metadata(&src).and_then(|m| m.modified()) {
-                    let _ = std::fs::File::options().write(true).open(&dest).and_then(|f| f.set_modified(t));
-                }
-            } else {
-                let _ = std::fs::remove_file(&dest);
-            }
-            let _ = tx.send_blocking(ok);
-        });
-        let u = self.clone();
-        glib::spawn_future_local(async move {
-            let ok = rx.recv().await.unwrap_or(false);
-            u.player.trim_save.set_label("Save Trimmed Clip");
-            u.player.trim_save.set_sensitive(true);
-            if ok {
-                u.player.trim_bar.set_reveal_child(false);
-                u.toast(&format!("Saved {}", out.file_name().unwrap_or_default().to_string_lossy()));
-                u.scan();
-            } else {
-                u.toast("Couldn't save the trimmed clip");
-            }
-        });
-    }
-
-    /// Test hooks for headless screenshots: CLIPS_SECTION=<game>, CLIPS_OPEN=<index>, CLIPS_RESCAN=1,
+    /// Test hooks for headless screenshots: CLIPS_SECTION=<game>, CLIPS_OPEN=<index>, CLIPS_RESCAN=1, CLIPS_EDIT=1, CLIPS_EXPORT=1, CLIPS_SETTINGS=1,
     /// CLIPS_SHOT=<png path> (taken after CLIPS_DELAY seconds, default 6; the app then quits).
     fn debug_hooks(self: &Rc<Self>) {
         let Ok(shot) = std::env::var("CLIPS_SHOT") else { return };
@@ -1340,14 +1381,31 @@ impl Ui {
             if std::env::var_os("CLIPS_RESCAN").is_some() {
                 u.scan();
             }
-            if std::env::var_os("CLIPS_TRIM").is_some() {
-                u.toggle_trim();
+            if std::env::var_os("CLIPS_EDIT").is_some() {
+                u.edit(false);
+            }
+            if let Some(file) = std::env::var_os("CLIPS_EDIT_FILE") {
+                let path = PathBuf::from(file);
+                let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                u.editor.open(&[path], &stem);
+                u.nav.push(&u.editor.page);
+                if std::env::var_os("CLIPS_EXPORT").is_some() {
+                    u.editor.export();
+                }
+            }
+            if let Some(other) = std::env::var_os("CLIPS_EDITOR_DEMO") {
+                u.edit(false);
+                let ed = u.editor.clone();
+                glib::timeout_add_seconds_local_once(1, move || ed.demo(PathBuf::from(other)));
+            }
+            if std::env::var_os("CLIPS_EXPORT").is_some() && std::env::var_os("CLIPS_EDIT_FILE").is_none() {
+                u.edit(true);
             }
             if std::env::var_os("CLIPS_SETTINGS").is_some() {
                 u.show_settings(true);
             }
             let u2 = u.clone();
-            glib::timeout_add_seconds_local_once(3, move || {
+            glib::timeout_add_seconds_local_once(std::env::var("CLIPS_SHOT_AFTER").ok().and_then(|v| v.parse().ok()).unwrap_or(3), move || {
                 let w = &u2.window;
                 let paintable = gtk::WidgetPaintable::new(Some(w));
                 let snap = gtk::Snapshot::new();
@@ -1355,7 +1413,7 @@ impl Ui {
                 if let (Some(node), Some(renderer)) = (snap.to_node(), w.renderer()) {
                     let _ = renderer.render_texture(&node, None).save_to_png(&shot);
                 }
-                w.close();
+                w.destroy();
             });
         });
     }

@@ -1,24 +1,62 @@
 # Clips
 
-A native GTK4 / libadwaita clip library in Rust. Browse every game clip in your folders, grouped by game,
-sorted by date, name, duration, size or game, and play them inline.
+A native GTK4 / libadwaita clip library, instant-replay recorder and clip editor for Linux, written in Rust.
 
-- Folders: `~/Videos` and `~/Personal/Videos` by default. Add more with the folder button (Ctrl+,).
-  Subfolders are scanned, hardlinks are shown once, and files are never moved or changed.
-- Dates come from the file name (SteelSeries, GPU Screen Recorder, NVIDIA and Roblox patterns), else from mtime.
-- Games come from the file name (`Game-Name__2024-…`) or from a per-game folder. "Set Game…" overrides it.
-- Game icons: `~/.local/share/clips/art/<Game>.png`.
-- Library state (favorites, hidden, games, window size): `~/.local/share/clips/library.json`.
-  Thumbnails: `~/.cache/clips/thumbs`. Needs `ffmpeg` and `ffprobe` on PATH.
+- **Library**: every game clip in your folders, grouped by game, sorted by date, name, duration, size or game,
+  with search, favorites and hiding. Dates come from file names (SteelSeries, GPU Screen Recorder, NVIDIA, OBS,
+  Roblox patterns), else from the file time. Games come from the file name, the folder, or "Set Game…".
+- **Instant replay**: keeps the last 15 s to 5 min of your screen in memory with
+  [GPU Screen Recorder](https://git.dec05eba.com/gpu-screen-recorder/about/) and saves it with one key, filed
+  under the game that is running. A second key starts and stops a full recording. Shortcuts can be a single key
+  (`F9`) or a combination (`Alt+F9`) and work in full-screen games (GNOME custom shortcuts).
+- **Separate audio tracks**: game and desktop sound, your microphone, and any app you pick (Discord voice chat,
+  for example) are each recorded on their own track, so you can mute them or change their volume later.
+- **Editor**: split a clip into pieces, trim pieces with handles, delete or reorder them, join other clips onto
+  the end (button or drag and drop), and mix the audio tracks with live preview. Undo and redo for every cut.
+- **Export**: MP4 (H.264, HEVC, AV1), WebM (VP9), MKV, MOV, GIF, MP3, M4A or WAV; resolution, frame rate,
+  quality or a target file size (two-pass, e.g. 10 MB for Discord), encoding speed, mixed or separate audio
+  tracks, audio bitrate, loudness normalization, fades, file name and folder. Shows the expected size before you
+  export and progress while it runs. The NVIDIA encoder is offered when ffmpeg and the driver support it.
+- **Drag and drop**: drag a card, the player's "Drag to Share" pill or a finished export straight into Discord,
+  a chat or a folder.
 
-Keys: Ctrl+F search, Ctrl+R rescan, Ctrl+←/→ or PgUp/PgDn previous/next clip, Esc back, Delete trash.
+## Keys
+
+Library: Ctrl+F search, Ctrl+R rescan, Ctrl+, folders. Player: Ctrl+←/→ or PgUp/PgDn previous/next clip,
+E edit, Delete trash, Esc back.
+Editor: Space or K play/pause, S split at the playhead, Delete remove piece, Alt+←/→ move piece, ←/→ 1 s,
+J/L or Shift+←/→ 5 s, Home/End, Ctrl+Z / Ctrl+Shift+Z undo/redo, Ctrl+E export. Double-click a volume
+percentage to reset it to 100%.
+
+## Requirements
+
+GTK 4.14+, libadwaita 1.6+, GStreamer (base, good, and a decoder such as gst-libav), `ffmpeg` and `ffprobe` on
+PATH. Recording needs the GPU Screen Recorder Flatpak (`com.dec05eba.gpu_screen_recorder`), PipeWire and a
+GNOME session (portal capture, custom shortcuts).
 
 ## Build
 
-The desktop (Bazzite) has no GTK headers, so builds run in the `clips-build` distrobox (Fedora 45):
+    cargo build --release && cargo test --release
+    cargo test --release -- --ignored   # real ffmpeg exports in every format
+    ./install.sh                        # ~/.local/bin/clips, desktop file and icon
 
-    distrobox enter clips-build -- bash -lc 'cd ~/src/clips && cargo build --release && cargo test --release'
-    ./install.sh
+On immutable systems without GTK headers, build in a toolbox/distrobox with `gtk4-devel`, `libadwaita-devel`,
+`gstreamer1-devel` and `gstreamer1-plugins-base-devel`.
 
-Headless screenshot: start `weston --backend=headless --socket=wl-clips` in the box, then run
-`WAYLAND_DISPLAY=wl-clips CLIPS_SHOT=out.png [CLIPS_SECTION=Fortnite] [CLIPS_OPEN=0] clips`.
+## Files
+
+- Library state (folders, favorites, hidden, games, recorder and export settings): `~/.local/share/clips/library.json`
+- Game icons (optional): `~/.local/share/clips/art/<Game>.png`
+- Thumbnails and filmstrips: `~/.cache/clips/`
+- Recorder service: `~/.config/systemd/user/clips-replay.service` (written by the app; change settings in the app)
+- Audio track names are stored on each recorded clip in the `user.clips.tracks` extended attribute.
+
+## Headless screenshots
+
+Start `weston --backend=headless --socket=wl-clips`, then run with `WAYLAND_DISPLAY=wl-clips CLIPS_SHOT=out.png`
+and optionally `CLIPS_SECTION=<game>`, `CLIPS_OPEN=<n>`, `CLIPS_EDIT=1`, `CLIPS_EXPORT=1`, `CLIPS_EDIT_FILE=<path>`,
+`CLIPS_SETTINGS=1`, `CLIPS_SILENT=1` (no sound), `CLIPS_DELAY` / `CLIPS_SHOT_AFTER` (seconds).
+
+## License
+
+MIT

@@ -18,7 +18,7 @@ const GENERIC_DIRS: &[&str] = &[
     "videos", "video", "clips", "replays", "replay", "recordings", "captures", "screencasts",
     "steelseries moments", "gpu screen recorder", "desktop", "capcut exports", "personal",
     "exported clips", "shared clips", "nvidia", "medal", "outplayed", "ideapad", "thinkpad", "downloads",
-    "documents", "pictures", "camera roll", "screen recordings",
+    "documents", "pictures", "camera roll", "screen recordings", "exports",
 ];
 
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
@@ -52,19 +52,16 @@ pub struct Store {
     pub window: Option<(i32, i32, bool)>,
     #[serde(default)]
     pub recorder: crate::recorder::Recorder,
+    /// Last export choices.
+    #[serde(default)]
+    pub export: crate::export::Settings,
     /// Settings version, for one-time upgrades in `load`.
     #[serde(default)]
     pub version: u32,
 }
 
-/// Folders that hold clips on this setup; any that exist are added on first run / upgrade.
-const CLIP_FOLDERS: &[&str] = &[
-    "Videos",
-    "Personal/Videos",
-    "Personal/Desktop",
-    "Personal/Documents",
-    "Personal/Downloads (personal files only)",
-];
+/// Folders (under home) added on first run if they exist; more can be added in the app.
+const CLIP_FOLDERS: &[&str] = &["Videos"];
 const VERSION: u32 = 2;
 
 pub fn data_dir() -> PathBuf {
@@ -89,8 +86,7 @@ impl Store {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        // Version 2 added recording and the old-clip folders. Files written by an older build lack
-        // the version, so this also repairs settings that an old window saved over.
+        // First run (or a file from before versioning): start from the default folders.
         if store.version < VERSION {
             let home = gtk::glib::home_dir();
             for f in CLIP_FOLDERS.iter().map(|p| home.join(p)).filter(|p| p.is_dir()) {
@@ -98,7 +94,6 @@ impl Store {
                     store.folders.push(f);
                 }
             }
-            store.recorder.enabled = true;
             store.version = VERSION;
             store.save();
         }
@@ -125,7 +120,7 @@ pub enum Msg {
 }
 
 /// FNV-1a, stable across Rust versions so thumbnail names never change.
-fn fnv(s: &str) -> u64 {
+pub fn fnv(s: &str) -> u64 {
     s.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
 }
 
