@@ -83,6 +83,9 @@ pub struct Editor {
     pending: Cell<Option<(f64, bool)>>,
     frames: async_channel::Sender<Frame>,
     drag: RefCell<Option<Drag>>,
+    /// Seconds the timeline width stands for, kept after a trim so trimming never zooms the timeline;
+    /// 0 = fit (reset by splits, deletes, joins, undo).
+    span: Cell<f64>,
     name: RefCell<String>,
     settings: Rc<RefCell<export::Settings>>,
     save_settings: Rc<dyn Fn()>,
@@ -227,6 +230,7 @@ impl Editor {
             pending: Cell::new(None),
             frames: tx,
             drag: RefCell::new(None),
+            span: Cell::new(0.0),
             name: RefCell::new(String::new()),
             settings,
             save_settings,
@@ -278,6 +282,7 @@ impl Editor {
         self.undo.borrow_mut().clear();
         self.redo.borrow_mut().clear();
         self.selected.set(None);
+        self.span.set(0.0);
         self.cur.set(0);
         self.pos.set(0.0);
         self.picture.set_paintable(None::<&gdk::Paintable>);
@@ -738,6 +743,7 @@ impl Editor {
     fn snapshot(&self) {
         self.undo.borrow_mut().push(self.segs.borrow().clone());
         self.redo.borrow_mut().clear();
+        self.span.set(0.0);
     }
 
     fn changed(self: &Rc<Self>) {
@@ -805,6 +811,7 @@ impl Editor {
         let Some(prev) = from.borrow_mut().pop() else { return };
         to.borrow_mut().push(self.segs.borrow().clone());
         *self.segs.borrow_mut() = prev;
+        self.span.set(0.0);
         self.selected.set(None);
         self.changed();
         self.seek(self.pos.get(), gst::SeekFlags::ACCURATE);
@@ -874,8 +881,10 @@ impl Editor {
                 .enumerate()
                 .map(|(i, b)| {
                     if i == k {
-                        // Show all the footage the handle can reach.
-                        let (t0, t1) = if left { (0.0, b.t1) } else { (b.t0, sources[s.src].duration) };
+                        // At the timeline's ends, show all the footage the handle can reach (between pieces the
+                        // neighbour is in the way, so nothing extra).
+                        let n = base.len();
+                        let (t0, t1) = if left { (if k == 0 { 0.0 } else { s.start }, b.t1) } else { (b.t0, if k + 1 == n { sources[s.src].duration } else { s.end }) };
                         Span { x0: at(s.start), x1: at(s.end), px0: at(t0), px1: at(t1), t0, t1 }
                     } else if (i < k) == left {
                         Span { x0: b.x0 + shift, x1: b.x1 + shift, px0: b.px0 + shift, px1: b.px1 + shift, ..*b }
@@ -888,11 +897,11 @@ impl Editor {
         let n = segs.len();
         let (Some(first), Some(last)) = (segs.first(), segs.last()) else { return vec![] };
         let total = self.total().max(0.001);
-        // Cut-off footage before the first piece and after the last one stays in view, dimmed (up to half
-        // the edit's length each side), so it can be dragged back in.
-        let head = first.start.min(total * 0.5);
-        let tail = (sources[last.src].duration - last.end).clamp(0.0, total * 0.5);
-        let pps = (width - 2.0 * PAD - GAP * (n - 1) as f64).max(1.0) / (total + head + tail);
+        // All cut-off footage before the first piece and after the last one stays in view, dimmed, so a trim
+        // never rescales the timeline and the footage can be dragged back in.
+        let head = first.start;
+        let tail = (sources[last.src].duration - last.end).max(0.0);
+        let pps = (width - 2.0 * PAD - GAP * (n - 1) as f64).max(1.0) / (total + head + tail).max(self.span.get());
         let mut x = PAD + head * pps;
         segs.iter()
             .enumerate()
@@ -1111,6 +1120,11 @@ impl Editor {
 
     fn release(self: &Rc<Self>) {
         let d = self.drag.borrow_mut().take();
+        if let Some(Drag::Trim { pps, .. }) = d {
+            // Keep the scale the trim was made at.
+            let n = self.segs.borrow().len();
+            self.span.set((self.timeline.width() as f64 - 2.0 * PAD - GAP * n.saturating_sub(1) as f64).max(1.0) / pps);
+        }
         if let Some(Drag::Trim { seg, orig, .. }) = d {
             if self.segs.borrow().get(seg) == Some(&orig) {
                 self.undo.borrow_mut().pop();
