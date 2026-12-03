@@ -198,23 +198,58 @@ fn notify(title: &str, body: &str) {
     if std::env::var_os("CLIPS_QUIET").is_some() {
         return eprintln!("notify: {title}: {body}");
     }
-    use gtk::glib::{variant::ToVariant, VariantDict};
+    use gtk::glib::{variant::ToVariant, Variant};
     let Ok(bus) = gtk::gio::bus_get_sync(gtk::gio::BusType::Session, gtk::gio::Cancellable::NONE) else { return };
-    let hints = VariantDict::new(None);
-    hints.insert("transient", true);
-    hints.insert("desktop-entry", "org.local.Clips");
-    let args = ("Clips", 0u32, "org.local.Clips", title, body, Vec::<String>::new(), hints.end(), 4000i32).to_variant();
-    let _ = bus.call_sync(
-        Some("org.freedesktop.Notifications"),
-        "/org/freedesktop/Notifications",
-        "org.freedesktop.Notifications",
-        "Notify",
+    let call = |method: &str, args: gtk::glib::Variant| {
+        bus.call_sync(
+            Some("org.freedesktop.Notifications"),
+            "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications",
+            method,
+            Some(&args),
+            None,
+            gtk::gio::DBusCallFlags::NONE,
+            2000,
+            gtk::gio::Cancellable::NONE,
+        )
+    };
+    // GNOME hides banners over full-screen games unless they are critical; critical ones never expire on their
+    // own, so close it ourselves after a few seconds.
+    let hints: std::collections::HashMap<&str, Variant> = [
+        ("transient", true.to_variant()),
+        ("desktop-entry", "org.local.Clips".to_variant()),
+        ("urgency", 2u8.to_variant()),
+    ]
+    .into();
+    let args = ("Clips", 0u32, "org.local.Clips", title, body, Vec::<String>::new(), hints, 3000i32).to_variant();
+    let reply = match call("Notify", args) {
+        Ok(r) => r,
+        Err(e) => return eprintln!("notify: {e}"),
+    };
+    let id = reply.child_value(0).get::<u32>().unwrap_or(0);
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let _ = call("CloseNotification", (id,).to_variant());
+}
+
+/// Tell an open Clips window to pick up the new file right away.
+fn refresh_app() {
+    use gtk::glib::variant::ToVariant;
+    let Ok(bus) = gtk::gio::bus_get_sync(gtk::gio::BusType::Session, gtk::gio::Cancellable::NONE) else { return };
+    let platform = std::collections::HashMap::<&str, gtk::glib::Variant>::new();
+    let args = ("rescan", Vec::<gtk::glib::Variant>::new(), platform).to_variant();
+    if let Err(e) = bus.call_sync(
+        Some(crate::APP_ID),
+        "/org/local/Clips",
+        "org.freedesktop.Application",
+        "ActivateAction",
         Some(&args),
         None,
-        gtk::gio::DBusCallFlags::NONE,
+        gtk::gio::DBusCallFlags::NO_AUTO_START,
         2000,
         gtk::gio::Cancellable::NONE,
-    );
+    ) {
+        eprintln!("refresh: {e}");
+    }
 }
 
 fn sound(name: &str) {
@@ -222,20 +257,24 @@ fn sound(name: &str) {
         return;
     }
     let file = format!("/usr/share/sounds/freedesktop/stereo/{name}.oga");
-    let _ = Command::new("pw-play").arg("--volume=0.6").arg(file).spawn();
+    let _ = Command::new("pw-play").arg("--volume=1.0").arg(file).spawn();
 }
 
 /// `clips --save`: save the replay buffer as a clip.
 pub fn save_clip(r: &Recorder) -> i32 {
+    // Sound right on the key press; writing a long clip from memory takes a moment.
+    sound("camera-shutter");
     match request("save-replay", serde_json::Value::Null) {
         Ok(path) => {
-            sound("camera-shutter");
-            let (dest, game) = file_clip(r, &path, "Clip");
+            let (_, game) = file_clip(r, &path, "Clip");
+            refresh_app();
             let what = game.unwrap_or_else(|| "Desktop".into());
-            notify("Clip saved", &format!("{what} · last {} s · {}", r.seconds, dest.file_name().unwrap_or_default().to_string_lossy()));
+            let len = if r.seconds % 60 == 0 { format!("{} min", r.seconds / 60) } else { format!("{} s", r.seconds) };
+            notify("Clip saved", &format!("{what} · last {len}"));
             0
         }
         Err(e) => {
+            sound("dialog-error");
             notify("Couldn't save clip", &format!("{e}. Open Clips → Settings → Recording."));
             1
         }
@@ -250,8 +289,9 @@ pub fn toggle_record(r: &Recorder) -> i32 {
         match request("stop-replay-recording", serde_json::Value::Null) {
             Ok(path) => {
                 sound("complete");
-                let (dest, game) = file_clip(r, &path, "Recording");
-                notify("Recording saved", &format!("{} · {}", game.unwrap_or_else(|| "Desktop".into()), dest.file_name().unwrap_or_default().to_string_lossy()));
+                let (_, game) = file_clip(r, &path, "Recording");
+                refresh_app();
+                notify("Recording saved", &game.unwrap_or_else(|| "Desktop".into()));
                 return 0;
             }
             // GPU Screen Recorder restarted since the flag was written: start a new recording instead.
@@ -266,6 +306,7 @@ pub fn toggle_record(r: &Recorder) -> i32 {
             0
         }
         Err(e) => {
+            sound("dialog-error");
             notify("Couldn't start recording", &format!("{e}. Open Clips → Settings → Recording."));
             1
         }

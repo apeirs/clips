@@ -7,7 +7,7 @@ mod window;
 use adw::prelude::*;
 use gtk::{gdk, glib};
 
-const APP_ID: &str = "org.local.Clips";
+pub const APP_ID: &str = "org.local.Clips";
 
 const CSS: &str = r#"
 .page-header { padding: 22px 30px 6px 30px; }

@@ -493,6 +493,15 @@ impl Ui {
             group.add_action(&a);
         };
         simple("refresh", |u| u.scan());
+        // `clips --save` / `--record` call app.rescan over D-Bus so a new clip shows up at once.
+        let rescan = gio::SimpleAction::new("rescan", None);
+        let weak = Rc::downgrade(self);
+        rescan.connect_activate(move |_, _| {
+            if let Some(u) = weak.upgrade() {
+                u.scan();
+            }
+        });
+        app.add_action(&rescan);
         simple("search", |u| {
             u.nav.pop_to_tag("library");
             u.search.grab_focus();
