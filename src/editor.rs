@@ -35,9 +35,25 @@ struct Playback {
     ready: bool,
 }
 
+/// Where a piece sits on the timeline: the piece covers `x0..x1`; its film strip spans `px0..px1` and shows
+/// source times `t0..t1`, dimmed outside the piece (footage that is cut off but can be dragged back in).
+#[derive(Clone, Copy)]
+struct Span {
+    x0: f64,
+    x1: f64,
+    px0: f64,
+    px1: f64,
+    t0: f64,
+    t1: f64,
+}
+
+#[derive(Clone)]
 enum Drag {
     Scrub,
-    Trim { seg: usize, left: bool, orig: Segment, secs_per_px: f64 },
+    /// Trimming piece `seg` from the layout `base` at the press. The scale (`pps`, pixels per second) stays
+    /// fixed and everything on the dragged side moves with the handle, so the handle follows the pointer.
+    /// The dragged edge may go from source time `lo` to `hi`.
+    Trim { seg: usize, left: bool, orig: Segment, pps: f64, base: Vec<Span>, lo: f64, hi: f64 },
 }
 
 pub struct Editor {
@@ -49,6 +65,7 @@ pub struct Editor {
     play_btn: gtk::Button,
     mixer: gtk::ListBox,
     mixer_empty: gtk::Label,
+    mixer_hint: gtk::Label,
     toasts: adw::ToastOverlay,
     sources: RefCell<Vec<Source>>,
     strips: RefCell<Vec<Option<cairo::ImageSurface>>>,
@@ -145,12 +162,20 @@ impl Editor {
 
         let mixer = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build();
         let mixer_empty = gtk::Label::builder().label("This clip has no sound.").css_classes(["dim-label"]).xalign(0.0).build();
+        let mixer_hint = gtk::Label::builder()
+            .label("This clip has all its sound on one track, so game, voice chat and microphone can't be set apart. Clips you record from now on keep them on separate tracks.")
+            .wrap(true)
+            .xalign(0.0)
+            .css_classes(["dim-label", "caption"])
+            .visible(false)
+            .build();
         let mixer_head = gtk::Label::builder().label("Audio").xalign(0.0).css_classes(["heading"]).build();
         let mixer_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
         mixer_box.add_css_class("mixer");
         mixer_box.append(&mixer_head);
         mixer_box.append(&mixer);
         mixer_box.append(&mixer_empty);
+        mixer_box.append(&mixer_hint);
 
         let bottom = gtk::Box::new(gtk::Orientation::Vertical, 0);
         bottom.append(&transport);
@@ -185,6 +210,7 @@ impl Editor {
             play_btn,
             mixer,
             mixer_empty,
+            mixer_hint,
             toasts,
             sources: RefCell::new(vec![]),
             strips: RefCell::new(vec![]),
@@ -322,14 +348,19 @@ impl Editor {
         let mut tracks = self.tracks.borrow_mut();
         let old = tracks.len();
         for i in old..n {
+            // The recorder's notes on the file first, then the stream's own tags.
             let name = sources
                 .iter()
                 .filter(|s| s.audio > i)
                 .find_map(|s| crate::recorder::track_names(&s.path).get(i).cloned().filter(|n| !n.is_empty()))
-                .unwrap_or_else(|| if n == 1 { "Sound".into() } else { format!("Track {}", i + 1) });
+                .or_else(|| sources.iter().find_map(|s| s.audio_names.get(i).cloned().filter(|n| !n.is_empty())))
+                .unwrap_or_else(|| if n == 1 { "All Sound".into() } else { format!("Track {}", i + 1) });
             tracks.push(Track { name, volume: 1.0, muted: false });
         }
         *self.mix.lock().unwrap() = tracks.iter().map(|t| (t.volume, t.muted)).collect();
+        // One combined track (older clips): say why there is nothing to set apart.
+        let combined = n == 1 && tracks[0].name != "Microphone" && sources.iter().all(|s| s.audio <= 1);
+        self.mixer_hint.set_visible(combined);
         drop(tracks);
         drop(sources);
         if old != n || n == 0 {
@@ -830,16 +861,52 @@ impl Editor {
 
     // ---- timeline drawing and input
 
-    fn layout(&self, width: f64) -> Vec<(f64, f64)> {
+    fn layout(&self, width: f64) -> Vec<Span> {
         let segs = self.segs.borrow();
+        let sources = self.sources.borrow();
+        if let Some(Drag::Trim { seg: k, left, orig, pps, base, .. }) = self.drag.borrow().as_ref() {
+            let (k, left, pps) = (*k, *left, *pps);
+            let s = segs[k];
+            let shift = if left { (s.start - orig.start) * pps } else { (s.end - orig.end) * pps };
+            let at = |t: f64| base[k].x0 + (t - orig.start) * pps;
+            return base
+                .iter()
+                .enumerate()
+                .map(|(i, b)| {
+                    if i == k {
+                        // Show all the footage the handle can reach.
+                        let (t0, t1) = if left { (0.0, b.t1) } else { (b.t0, sources[s.src].duration) };
+                        Span { x0: at(s.start), x1: at(s.end), px0: at(t0), px1: at(t1), t0, t1 }
+                    } else if (i < k) == left {
+                        Span { x0: b.x0 + shift, x1: b.x1 + shift, px0: b.px0 + shift, px1: b.px1 + shift, ..*b }
+                    } else {
+                        *b
+                    }
+                })
+                .collect();
+        }
         let n = segs.len();
+        let (Some(first), Some(last)) = (segs.first(), segs.last()) else { return vec![] };
         let total = self.total().max(0.001);
-        let avail = (width - 2.0 * PAD - GAP * n.saturating_sub(1) as f64).max(1.0);
-        let mut x = PAD;
+        // Cut-off footage before the first piece and after the last one stays in view, dimmed (up to half
+        // the edit's length each side), so it can be dragged back in.
+        let head = first.start.min(total * 0.5);
+        let tail = (sources[last.src].duration - last.end).clamp(0.0, total * 0.5);
+        let pps = (width - 2.0 * PAD - GAP * (n - 1) as f64).max(1.0) / (total + head + tail);
+        let mut x = PAD + head * pps;
         segs.iter()
-            .map(|s| {
-                let w = (s.len() / total * avail).max(2.0);
-                let r = (x, x + w);
+            .enumerate()
+            .map(|(i, s)| {
+                let w = (s.len() * pps).max(2.0);
+                let mut r = Span { x0: x, x1: x + w, px0: x, px1: x + w, t0: s.start, t1: s.end };
+                if i == 0 {
+                    r.px0 -= head * pps;
+                    r.t0 -= head;
+                }
+                if i + 1 == n {
+                    r.px1 += tail * pps;
+                    r.t1 += tail;
+                }
                 x += w + GAP;
                 r
             })
@@ -848,9 +915,9 @@ impl Editor {
 
     fn x_to_time(&self, x: f64, width: f64) -> (usize, f64) {
         let lay = self.layout(width);
-        for (k, (x0, x1)) in lay.iter().enumerate() {
-            if x < *x1 + GAP / 2.0 || k + 1 == lay.len() {
-                let f = ((x - x0) / (x1 - x0).max(1.0)).clamp(0.0, 1.0);
+        for (k, r) in lay.iter().enumerate() {
+            if x < r.x1 + GAP / 2.0 || k + 1 == lay.len() {
+                let f = ((x - r.x0) / (r.x1 - r.x0).max(1.0)).clamp(0.0, 1.0);
                 return (k, self.seg_start(k) + f * self.segs.borrow()[k].len());
             }
         }
@@ -861,8 +928,8 @@ impl Editor {
         let lay = self.layout(width);
         let Some((k, src_t)) = self.locate(t) else { return PAD };
         let seg = self.segs.borrow()[k];
-        let (x0, x1) = lay[k];
-        x0 + (src_t - seg.start) / seg.len().max(0.001) * (x1 - x0)
+        let r = lay[k];
+        r.x0 + (src_t - seg.start) / seg.len().max(0.001) * (r.x1 - r.x0)
     }
 
     fn draw(&self, cr: &cairo::Context, width: f64, height: f64) {
@@ -871,39 +938,63 @@ impl Editor {
         let segs = self.segs.borrow();
         let sources = self.sources.borrow();
         let strips = self.strips.borrow();
-        for (k, (seg, (x0, x1))) in segs.iter().zip(&lay).enumerate() {
-            let w = x1 - x0;
+        // Film frames keep their shape: each slot shows the strip frame nearest its moment in `t0..t1`,
+        // spread over `px0..px1`.
+        let paint_strip = |strip: &cairo::ImageSurface, dur: f64, px0: f64, px1: f64, t0: f64, t1: f64| {
+            let (tile_w, tile_h) = (STRIP_TILE.0 as f64, STRIP_TILE.1 as f64);
+            let n = (strip.width() as f64 / tile_w).floor().max(1.0);
+            let k = h / tile_h;
+            let slot = tile_w * k;
+            let w = (px1 - px0).max(1.0);
+            let mut x = px0;
+            while x < px1 {
+                let t = t0 + ((x + slot / 2.0 - px0) / w).clamp(0.0, 1.0) * (t1 - t0);
+                let tile = (t / dur.max(0.001) * n).floor().clamp(0.0, n - 1.0);
+                cr.save().ok();
+                cr.rectangle(x, y0, slot + 0.5, h);
+                cr.clip();
+                cr.translate(x - tile * tile_w * k, y0);
+                cr.scale(k, k);
+                cr.set_source_surface(strip, 0.0, 0.0).ok();
+                cr.source().set_filter(cairo::Filter::Good);
+                cr.paint().ok();
+                cr.restore().ok();
+                x += slot;
+            }
+        };
+        let strip_of = |seg: &Segment| strips.get(seg.src).and_then(|s| s.as_ref()).zip(sources.get(seg.src));
+        // Cut-off footage, dimmed, underneath all pieces.
+        for (seg, r) in segs.iter().zip(&lay) {
+            if r.px0 < r.x0 - 0.5 || r.px1 > r.x1 + 0.5 {
+                let strip = strip_of(seg);
+                cr.save().ok();
+                rounded(cr, r.px0, y0, r.px1 - r.px0, h, 8.0);
+                cr.clip();
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.08);
+                cr.paint().ok();
+                if let Some((strip, src)) = strip {
+                    paint_strip(strip, src.duration, r.px0, r.px1, r.t0, r.t1);
+                }
+                cr.set_source_rgba(0.0, 0.0, 0.0, 0.62);
+                cr.paint().ok();
+                cr.restore().ok();
+            }
+        }
+        for (k, (seg, r)) in segs.iter().zip(&lay).enumerate() {
+            let (x0, w) = (r.x0, r.x1 - r.x0);
+            let strip = strip_of(seg);
             cr.save().ok();
-            rounded(cr, *x0, y0, w, h, 8.0);
+            rounded(cr, x0, y0, w, h, 8.0);
             cr.clip();
             cr.set_source_rgba(1.0, 1.0, 1.0, 0.08);
             cr.paint().ok();
-            if let (Some(Some(strip)), Some(src)) = (strips.get(seg.src), sources.get(seg.src)) {
-                // Frames keep their shape: each slot shows the strip frame nearest its moment.
-                let (tile_w, tile_h) = (STRIP_TILE.0 as f64, STRIP_TILE.1 as f64);
-                let n = (strip.width() as f64 / tile_w).floor().max(1.0);
-                let k = h / tile_h;
-                let slot = tile_w * k;
-                let mut x = *x0;
-                while x < *x1 {
-                    let t = seg.start + ((x + slot / 2.0 - x0) / w).clamp(0.0, 1.0) * seg.len();
-                    let tile = (t / src.duration.max(0.001) * n).floor().clamp(0.0, n - 1.0);
-                    cr.save().ok();
-                    cr.rectangle(x, y0, slot + 0.5, h);
-                    cr.clip();
-                    cr.translate(x - tile * tile_w * k, y0);
-                    cr.scale(k, k);
-                    cr.set_source_surface(strip, 0.0, 0.0).ok();
-                    cr.source().set_filter(cairo::Filter::Good);
-                    cr.paint().ok();
-                    cr.restore().ok();
-                    x += slot;
-                }
+            if let Some((strip, src)) = strip {
+                paint_strip(strip, src.duration, r.px0, r.px1, r.t0, r.t1);
             }
             cr.restore().ok();
             if self.selected.get() != Some(k) {
                 cr.save().ok();
-                rounded(cr, *x0, y0, w, h, 8.0);
+                rounded(cr, x0, y0, w, h, 8.0);
                 cr.set_source_rgba(0.0, 0.0, 0.0, 0.18);
                 cr.fill().ok();
                 cr.restore().ok();
@@ -911,7 +1002,7 @@ impl Editor {
         }
         // Selected piece: a yellow frame with grab handles at both ends.
         if let Some(k) = self.selected.get().filter(|k| *k < lay.len()) {
-            let (x0, x1) = lay[k];
+            let (x0, x1) = (lay[k].x0, lay[k].x1);
             let (r, g, b) = YELLOW;
             cr.set_source_rgb(r, g, b);
             cr.set_line_width(3.0);
@@ -953,14 +1044,79 @@ impl Editor {
 
     fn handle_at(&self, x: f64, width: f64) -> Option<(usize, bool)> {
         let k = self.selected.get()?;
-        let (x0, x1) = *self.layout(width).get(k)?;
-        if (x0 - HANDLE - 2.0..=x0 + 4.0).contains(&x) {
+        let r = *self.layout(width).get(k)?;
+        let (x0, x1) = (r.x0, r.x1);
+        // Generous grab areas: the drawn handle plus a few pixels into the piece.
+        if (x0 - HANDLE - 6.0..=x0 + 8.0).contains(&x) {
             Some((k, true))
-        } else if (x1 - 4.0..=x1 + HANDLE + 2.0).contains(&x) {
+        } else if (x1 - 8.0..=x1 + HANDLE + 6.0).contains(&x) {
             Some((k, false))
         } else {
             None
         }
+    }
+
+    fn press(self: &Rc<Self>, x: f64) {
+        self.timeline.grab_focus();
+        let width = self.timeline.width() as f64;
+        if let Some((k, left)) = self.handle_at(x, width) {
+            let orig = self.segs.borrow()[k];
+            let dur = self.sources.borrow()[orig.src].duration;
+            let base = self.layout(width);
+            let b = base[k];
+            let pps = (b.x1 - b.x0) / orig.len().max(0.001);
+            // The handle can travel to the timeline's ends (the rest of the timeline makes way).
+            let (lo, hi) = if left { ((orig.start - (b.x0 - PAD) / pps).max(0.0), orig.end - 0.2) } else { (orig.start + 0.2, (orig.end + (width - PAD - b.x1) / pps).min(dur)) };
+            self.snapshot();
+            *self.drag.borrow_mut() = Some(Drag::Trim { seg: k, left, orig, pps, base, lo, hi });
+            if self.playing.get() {
+                self.toggle_play();
+            }
+            self.timeline.queue_draw();
+        } else {
+            let (k, t) = self.x_to_time(x, width);
+            self.selected.set(Some(k));
+            *self.drag.borrow_mut() = Some(Drag::Scrub);
+            self.seek(t, gst::SeekFlags::ACCURATE);
+        }
+    }
+
+    fn motion(self: &Rc<Self>, x: f64, dx: f64) {
+        let d = self.drag.borrow().clone();
+        match d {
+            Some(Drag::Scrub) => {
+                let (_, t) = self.x_to_time(x, self.timeline.width() as f64);
+                self.seek(t, gst::SeekFlags::KEY_UNIT | gst::SeekFlags::SNAP_NEAREST);
+            }
+            Some(Drag::Trim { seg: k, left, orig, pps, lo, hi, .. }) => {
+                let at = {
+                    let mut segs = self.segs.borrow_mut();
+                    let s = &mut segs[k];
+                    if left {
+                        s.start = (orig.start + dx / pps).clamp(lo, hi);
+                        s.start
+                    } else {
+                        s.end = (orig.end + dx / pps).clamp(lo, hi);
+                        s.end
+                    }
+                };
+                // Show the frame at the edge being dragged.
+                let t = self.seg_start(k) + if left { 0.0 } else { (at - self.segs.borrow()[k].start - 0.02).max(0.0) };
+                self.seek(t, gst::SeekFlags::KEY_UNIT | gst::SeekFlags::SNAP_NEAREST);
+                self.changed();
+            }
+            None => {}
+        }
+    }
+
+    fn release(self: &Rc<Self>) {
+        let d = self.drag.borrow_mut().take();
+        if let Some(Drag::Trim { seg, orig, .. }) = d {
+            if self.segs.borrow().get(seg) == Some(&orig) {
+                self.undo.borrow_mut().pop();
+            }
+        }
+        self.seek(self.pos.get(), gst::SeekFlags::ACCURATE);
     }
 
     fn install_input(self: &Rc<Self>) {
@@ -968,68 +1124,20 @@ impl Editor {
         let w = Rc::downgrade(self);
         drag.connect_drag_begin(move |g, x, _| {
             let Some(ed) = w.upgrade() else { return };
-            ed.timeline.grab_focus();
-            let width = ed.timeline.width() as f64;
-            if let Some((k, left)) = ed.handle_at(x, width) {
-                let orig = ed.segs.borrow()[k];
-                let avail = (width - 2.0 * PAD - GAP * ed.segs.borrow().len().saturating_sub(1) as f64).max(1.0);
-                ed.snapshot();
-                *ed.drag.borrow_mut() = Some(Drag::Trim { seg: k, left, orig, secs_per_px: ed.total() / avail });
-                if ed.playing.get() {
-                    ed.toggle_play();
-                }
-            } else {
-                let (k, t) = ed.x_to_time(x, width);
-                ed.selected.set(Some(k));
-                *ed.drag.borrow_mut() = Some(Drag::Scrub);
-                ed.seek(t, gst::SeekFlags::ACCURATE);
-            }
+            ed.press(x);
             g.set_state(gtk::EventSequenceState::Claimed);
         });
         let w = Rc::downgrade(self);
         drag.connect_drag_update(move |g, dx, _| {
             let Some(ed) = w.upgrade() else { return };
             let Some((sx, _)) = g.start_point() else { return };
-            let width = ed.timeline.width() as f64;
-            let d = ed.drag.borrow().as_ref().map(|d| match d {
-                Drag::Scrub => None,
-                Drag::Trim { seg, left, orig, secs_per_px } => Some((*seg, *left, *orig, *secs_per_px)),
-            });
-            match d {
-                Some(None) => {
-                    let (_, t) = ed.x_to_time(sx + dx, width);
-                    ed.seek(t, gst::SeekFlags::KEY_UNIT | gst::SeekFlags::SNAP_NEAREST);
-                }
-                Some(Some((k, left, orig, spp))) => {
-                    let dur = ed.sources.borrow()[orig.src].duration;
-                    let at = {
-                        let mut segs = ed.segs.borrow_mut();
-                        let s = &mut segs[k];
-                        if left {
-                            s.start = (orig.start + dx * spp).clamp(0.0, orig.end - 0.2);
-                            s.start
-                        } else {
-                            s.end = (orig.end + dx * spp).clamp(orig.start + 0.2, dur);
-                            s.end
-                        }
-                    };
-                    // Show the frame at the edge being dragged.
-                    let t = ed.seg_start(k) + if left { 0.0 } else { (at - ed.segs.borrow()[k].start - 0.02).max(0.0) };
-                    ed.seek(t, gst::SeekFlags::KEY_UNIT | gst::SeekFlags::SNAP_NEAREST);
-                    ed.changed();
-                }
-                None => {}
-            }
+            ed.motion(sx + dx, dx);
         });
         let w = Rc::downgrade(self);
         drag.connect_drag_end(move |_, _, _| {
-            let Some(ed) = w.upgrade() else { return };
-            if let Some(Drag::Trim { seg, orig, .. }) = ed.drag.borrow_mut().take() {
-                if ed.segs.borrow().get(seg) == Some(&orig) {
-                    ed.undo.borrow_mut().pop();
-                }
+            if let Some(ed) = w.upgrade() {
+                ed.release();
             }
-            ed.seek(ed.pos.get(), gst::SeekFlags::ACCURATE);
         });
         self.timeline.add_controller(drag);
 
@@ -1038,7 +1146,7 @@ impl Editor {
         let w = Rc::downgrade(self);
         motion.connect_motion(move |_, x, _| {
             let Some(ed) = w.upgrade() else { return };
-            let over = ed.handle_at(x, ed.timeline.width() as f64).is_some();
+            let over = ed.handle_at(x, ed.timeline.width() as f64).is_some() || matches!(*ed.drag.borrow(), Some(Drag::Trim { .. }));
             ed.timeline.set_cursor_from_name(Some(if over { "ew-resize" } else { "pointer" }));
         });
         self.timeline.add_controller(motion);

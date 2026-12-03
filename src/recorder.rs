@@ -40,7 +40,8 @@ impl Default for Recorder {
             fps: 60,
             quality: "very_high".into(),
             mic: false,
-            apart: Vec::new(),
+            // Discord voice on its own track, so a clip can be shared without the call.
+            apart: vec!["WEBRTC VoiceEngine".into()],
             save_key: "<Alt>F9".into(),
             record_key: "<Alt>F11".into(),
             dir: gtk::glib::home_dir().join("Videos").join("Clips"),
@@ -75,6 +76,36 @@ pub fn app_label(app: &str) -> String {
         "WEBRTC VoiceEngine" => "Voice Chat".into(),
         a => a.strip_prefix("PipeWire ALSA [").and_then(|a| a.strip_suffix(']')).unwrap_or(a).to_string(),
     }
+}
+
+/// A friendly name for an audio track from its title or handler tag (GPU Screen Recorder, SteelSeries,
+/// Discord and others), or None when the tag says nothing useful.
+pub fn track_label(tag: &str) -> Option<String> {
+    let tag = tag.trim().trim_matches('"');
+    if let Some(list) = tag.strip_prefix("Devices: ") {
+        let parts: Vec<&str> = list.split(", ").collect();
+        return Some(match parts[..] {
+            ["Default output"] => "Game & Desktop".into(),
+            ["Default input"] => "Microphone".into(),
+            ["Default output", "Default input"] | ["Default input", "Default output"] => "Desktop & Microphone".into(),
+            _ => list.into(),
+        });
+    }
+    if tag.starts_with("All applications except: ") {
+        return Some("Game & Desktop".into());
+    }
+    if let Some(list) = tag.strip_prefix("Applications: ") {
+        return Some(list.split(", ").map(app_label).collect::<Vec<_>>().join(", "));
+    }
+    // Discord clips: "<user id>:voice" and so on.
+    if let Some((_, kind)) = tag.split_once(':').filter(|(id, _)| id.chars().all(|c| c.is_ascii_digit())) {
+        return Some(match kind { "all" => "Everything", "voice" => "Voice Chat", "application" => "Game", k => k }.into());
+    }
+    let low = tag.to_lowercase();
+    if tag.is_empty() || low.contains("handle") || low.contains("media") || low == "simple_aac" || low == "stereo" {
+        return None;
+    }
+    Some(match tag { "Mic" => "Microphone", "Chat" => "Voice Chat", t => t }.into())
 }
 
 /// One GPU Screen Recorder audio source per track, with the track's name: everything else, each
@@ -516,6 +547,24 @@ fn game_from_process(exe: &str, args: &[String], environ: impl Fn() -> String) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn track_labels() {
+        let l = |t| track_label(t);
+        assert_eq!(l("Devices: Default output").as_deref(), Some("Game & Desktop"));
+        assert_eq!(l("Devices: Default input").as_deref(), Some("Microphone"));
+        assert_eq!(l("\"Devices: Default output, Default input\"").as_deref(), Some("Desktop & Microphone"));
+        assert_eq!(l("Applications: WEBRTC VoiceEngine").as_deref(), Some("Voice Chat"));
+        assert_eq!(l("All applications except: WEBRTC VoiceEngine").as_deref(), Some("Game & Desktop"));
+        assert_eq!(l("441581874440306698:voice").as_deref(), Some("Voice Chat"));
+        assert_eq!(l("0:all").as_deref(), Some("Everything"));
+        assert_eq!(l("Mic").as_deref(), Some("Microphone"));
+        assert_eq!(l("Chat").as_deref(), Some("Voice Chat"));
+        assert_eq!(l("Game").as_deref(), Some("Game"));
+        for generic in ["SoundHandler", "SoundHandle", "Core Media Audio", "ISO Media file produced by Google Inc.", "Bento4 Sound Handler", "OBS Audio Handler", "simple_aac", ""] {
+            assert_eq!(l(generic), None, "{generic}");
+        }
+    }
 
     fn g(exe: &str, args: &[&str]) -> Option<String> {
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();

@@ -23,6 +23,8 @@ pub struct Source {
     pub audio: usize,
     /// MP4 track ids of the audio streams, in order (to match GStreamer pads to tracks).
     pub audio_ids: Vec<u32>,
+    /// Names for the audio streams from their tags ("" when the file says nothing useful).
+    pub audio_names: Vec<String>,
 }
 
 /// A piece of a source, in source seconds.
@@ -469,7 +471,7 @@ pub fn command(s: &Settings, job: &Job, out: &Path, log: &Path) -> Vec<Vec<Strin
 /// Probe a file for the editor: duration, frame size and rate, audio streams.
 pub fn probe(path: &Path) -> Option<Source> {
     let out = Command::new("ffprobe")
-        .args(["-v", "error", "-show_entries", "stream=codec_type,width,height,avg_frame_rate,id:format=duration", "-of", "json"])
+        .args(["-v", "error", "-show_entries", "stream=codec_type,width,height,avg_frame_rate,id:stream_tags=title,handler_name:format=duration", "-of", "json"])
         .arg(path)
         .output()
         .ok()?;
@@ -491,6 +493,10 @@ pub fn probe(path: &Path) -> Option<Source> {
         fps: rate.unwrap_or(60.0).min(240.0),
         audio: audio.len(),
         audio_ids: audio.iter().filter_map(|s| s["id"].as_str().and_then(|i| u32::from_str_radix(i.trim_start_matches("0x"), 16).ok())).collect(),
+        audio_names: audio
+            .iter()
+            .map(|s| ["title", "handler_name"].iter().find_map(|k| s["tags"][k].as_str().and_then(crate::recorder::track_label)).unwrap_or_default())
+            .collect(),
     })
 }
 
@@ -953,7 +959,7 @@ mod tests {
     use super::*;
 
     fn job() -> Job {
-        let src = |p: &str, audio| Source { path: p.into(), duration: 60.0, width: 1920, height: 1080, fps: 60.0, audio, audio_ids: vec![] };
+        let src = |p: &str, audio| Source { path: p.into(), duration: 60.0, width: 1920, height: 1080, fps: 60.0, audio, audio_ids: vec![], audio_names: vec![] };
         Job {
             sources: vec![src("/a.mp4", 2), src("/b.mp4", 1)],
             segments: vec![Segment { src: 0, start: 1.0, end: 5.0 }, Segment { src: 1, start: 10.0, end: 16.0 }],

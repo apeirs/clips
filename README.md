@@ -9,9 +9,11 @@ A native GTK4 / libadwaita clip library, instant-replay recorder and clip editor
   [GPU Screen Recorder](https://git.dec05eba.com/gpu-screen-recorder/about/) and saves it with one key, filed
   under the game that is running. A second key starts and stops a full recording. Shortcuts can be a single key
   (`F9`) or a combination (`Alt+F9`) and work in full-screen games (GNOME custom shortcuts).
-- **Separate audio tracks**: game and desktop sound, your microphone, and any app you pick (Discord voice chat,
-  for example) are each recorded on their own track, so you can mute them or change their volume later.
-- **Editor**: split a clip into pieces, trim pieces with handles, delete or reorder them, join other clips onto
+- **Separate audio tracks**: game and desktop sound, Discord voice chat, your microphone, and any other app you
+  pick are each recorded on their own track, so you can mute them or change their volume later. Tracks in other
+  clips are named from the file too (SteelSeries Game / Chat / Mic, Discord clips, GPU Screen Recorder).
+- **Editor**: split a clip into pieces, trim pieces with handles (cut-off footage stays visible, dimmed, so you
+  can drag it back in), delete or reorder them, join other clips onto
   the end (button or drag and drop), and mix the audio tracks with live preview. Undo and redo for every cut.
 - **Export**: MP4 (H.264, HEVC, AV1), WebM (VP9), MKV, MOV, GIF, MP3, M4A or WAV; resolution, frame rate,
   quality or a target file size (two-pass, e.g. 10 MB for Discord), encoding speed, mixed or separate audio
@@ -56,6 +58,8 @@ On immutable systems without GTK headers, build in a toolbox/distrobox with `gtk
 Start `weston --backend=headless --socket=wl-clips`, then run with `WAYLAND_DISPLAY=wl-clips CLIPS_SHOT=out.png`
 and optionally `CLIPS_SECTION=<game>`, `CLIPS_OPEN=<n>`, `CLIPS_EDIT=1`, `CLIPS_EXPORT=1`, `CLIPS_EDIT_FILE=<path>`,
 `CLIPS_SETTINGS=1`, `CLIPS_SILENT=1` (no sound), `CLIPS_DELAY` / `CLIPS_SHOT_AFTER` (seconds).
+For mouse tests, run under `Xvfb` with `GDK_BACKEND=x11` and drive it with `xdotool` (input is handled about
+7 s after launch).
 
 ## License
 
