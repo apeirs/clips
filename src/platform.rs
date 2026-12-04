@@ -126,7 +126,10 @@ pub fn drag_file(path: PathBuf, done: impl FnOnce() + 'static) {
     if DRAGGING.with(|d| d.replace(true)) {
         return;
     }
-    gtk::glib::idle_add_local_once(move || {
+    // High priority: a default idle waits behind every frame while a video plays, until the button is up.
+    let mut job = Some((path, done));
+    gtk::glib::idle_add_local_full(gtk::glib::Priority::HIGH, move || {
+        let Some((path, done)) = job.take() else { return gtk::glib::ControlFlow::Break };
         use windows::Win32::System::Ole::{IDropSource, DROPEFFECT_COPY};
         use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
         let held = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0 };
@@ -139,6 +142,7 @@ pub fn drag_file(path: PathBuf, done: impl FnOnce() + 'static) {
         }
         done();
         DRAGGING.with(|d| d.set(false));
+        gtk::glib::ControlFlow::Break
     });
 }
 

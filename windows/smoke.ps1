@@ -99,7 +99,7 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 [Windows.Forms.Application]::Run(`$f)
 "@
 Set-Content "$Out\droptarget.ps1" $dropScript
-$drop = Start-Process powershell.exe -ArgumentList "-NoProfile", "-STA", "-File", "$Out\droptarget.ps1" -PassThru
+$drop = Start-Process powershell.exe -ArgumentList "-NoProfile", "-STA", "-File", "$Out\droptarget.ps1" -WindowStyle Hidden -PassThru
 Start-Sleep 3
 $h = (Get-Process -Id $gui.Id).MainWindowHandle
 $r = New-Object Mouse+RECT; [void][Mouse]::GetWindowRect($h, [ref]$r); [void][Mouse]::SetForegroundWindow($h)

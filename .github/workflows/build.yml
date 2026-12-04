@@ -93,7 +93,8 @@ jobs:
           New-Item HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE -Force | Out-Null
           Set-ItemProperty HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE DisablePrivacyExperience 1
           Get-Process | Where-Object MainWindowTitle | Format-Table Id, Name, MainWindowTitle -AutoSize | Out-String | Write-Host
-          Get-Process WWAHost, UserOOBEBroker, CloudExperienceHostBroker -ErrorAction SilentlyContinue | Stop-Process -Force
+          # The first sign-in screen, the WSL install prompt and an open Start menu all sit over the test's windows.
+          Get-Process WWAHost, UserOOBEBroker, CloudExperienceHostBroker, wsl, StartMenuExperienceHost -ErrorAction SilentlyContinue | Stop-Process -Force
       - name: End-to-end test on the runner's desktop
         timeout-minutes: 20
         shell: pwsh
