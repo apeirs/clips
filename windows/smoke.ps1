@@ -1,0 +1,177 @@
+# End-to-end test of a Clips bundle on a real Windows desktop (CI runner or a PC):
+#   pwsh windows/smoke.ps1 -Bundle dist\Clips-x64 -Out smoke [-Audio] [-Installer dist\Clips-...-setup.exe]
+# Records the real screen with Instant Replay, saves clips with the hotkey and the command line, records,
+# checks every file (tracks, lengths, frame rate, per-app sound split with -Audio) and takes screenshots.
+param([Parameter(Mandatory)] [string]$Bundle, [Parameter(Mandatory)] [string]$Out, [switch]$Audio, [string]$Installer)
+$ErrorActionPreference = "Continue"
+$Bundle = (Resolve-Path $Bundle).Path
+New-Item -ItemType Directory -Force $Out | Out-Null
+$Out = (Resolve-Path $Out).Path
+$exe = "$Bundle\bin\clips.exe"
+$fails = [Collections.Generic.List[string]]::new()
+function Check($ok, $what) { if ($ok) { Write-Host "ok   $what" } else { Write-Host "FAIL $what"; $fails.Add($what) } }
+
+# A profile of its own, and nothing from a development setup on PATH.
+$env:XDG_DATA_HOME = "$Out\profile\data"; $env:XDG_CONFIG_HOME = "$Out\profile\config"; $env:XDG_CACHE_HOME = "$Out\profile\cache"
+$env:PATH = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
+$env:CLIPS_QUIET = "1"
+$clips = "$Out\Clips"
+New-Item -ItemType Directory -Force "$env:XDG_DATA_HOME\clips", $clips | Out-Null
+
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+Add-Type @"
+using System; using System.Runtime.InteropServices;
+public static class Mouse {
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, uint d, UIntPtr e);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  public struct RECT { public int L, T, R, B; }
+  public static void Drag(int x0, int y0, int x1, int y1) {
+    SetCursorPos(x0, y0); System.Threading.Thread.Sleep(200); mouse_event(2, 0, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(150);
+    for (int i = 1; i <= 30; i++) { SetCursorPos(x0 + (x1 - x0) * i / 30, y0 + (y1 - y0) * i / 30); mouse_event(1, 0, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(30); }
+    System.Threading.Thread.Sleep(400); mouse_event(4, 0, 0, 0, UIntPtr.Zero); } }
+public static class Keys { [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+  public static void Chord(byte mod, byte key) { keybd_event(mod, 0, 0, UIntPtr.Zero); keybd_event(key, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(60);
+    keybd_event(key, 0, 2, UIntPtr.Zero); keybd_event(mod, 0, 2, UIntPtr.Zero); } }
+"@
+function Screen($name) {
+  $b = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+  $bmp = New-Object Drawing.Bitmap $b.Width, $b.Height
+  [Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [Drawing.Point]::Empty, $b.Size)
+  $bmp.Save("$Out\$name.png", [Drawing.Imaging.ImageFormat]::Png)
+}
+function Tone($freq, $secs, $player) {
+  $rate = 44100; $n = $rate * $secs; $ms = New-Object IO.MemoryStream; $w = New-Object IO.BinaryWriter($ms)
+  $w.Write([Text.Encoding]::ASCII.GetBytes("RIFF")); $w.Write([int](36 + $n * 2)); $w.Write([Text.Encoding]::ASCII.GetBytes("WAVEfmt "))
+  $w.Write([int]16); $w.Write([int16]1); $w.Write([int16]1); $w.Write([int]$rate); $w.Write([int]($rate * 2)); $w.Write([int16]2); $w.Write([int16]16)
+  $w.Write([Text.Encoding]::ASCII.GetBytes("data")); $w.Write([int]($n * 2))
+  for ($i = 0; $i -lt $n; $i++) { $w.Write([int16](6000 * [Math]::Sin(2 * [Math]::PI * $freq * $i / $rate))) }
+  $wav = "$Out\tone-$freq.wav"; [IO.File]::WriteAllBytes($wav, $ms.ToArray())
+  Start-Process $player -ArgumentList "-NoProfile", "-Command", "(New-Object Media.SoundPlayer '$wav').PlaySync()" -WindowStyle Hidden -PassThru
+}
+function Probe($f, $what) { & "$Bundle\bin\ffprobe.exe" -v error -show_entries $what -of csv=p=0 $f }
+function Level($f, $track, $freq) {
+  $af = if ($freq) { "bandpass=f=$($freq):width_type=h:w=60,volumedetect" } else { "volumedetect" }
+  $o = & "$Bundle\bin\ffmpeg.exe" -hide_banner -nostdin -i $f -map "0:a:$track" -af $af -f null NUL 2>&1 | Select-String "max_volume: (-?[\d.]+)"
+  if ($o) { [double]$o.Matches[0].Groups[1].Value } else { -999 }
+}
+
+# Settings: replay on, 15 s, Windows PowerShell on its own track (it plays one of the test tones).
+$dir = $clips.Replace('\', '\\')
+Set-Content "$env:XDG_DATA_HOME\clips\library.json" "{`"version`":2,`"clips`":{},`"folders`":[`"$dir`"],`"recorder`":{`"enabled`":true,`"seconds`":15,`"fps`":60,`"quality`":`"high`",`"mic`":false,`"apart`":[`"powershell`"],`"save_key`":`"<Alt>F9`",`"record_key`":`"<Alt>F11`",`"dir`":`"$dir`"}}"
+
+# Something that moves on screen: the app playing a test video.
+& "$Bundle\bin\ffmpeg.exe" -v error -y -f lavfi -i "testsrc2=size=1280x720:rate=30:duration=90" -f lavfi -i "sine=frequency=300:duration=90" -c:v libx264 -preset ultrafast -c:a aac -shortest "$clips\moving.mp4"
+Check (Test-Path "$clips\moving.mp4") "test video made with the bundled ffmpeg"
+
+$rec = Start-Process $exe -ArgumentList "--recorder" -PassThru -RedirectStandardError "$Out\recorder.log"
+Start-Sleep 3
+$env:CLIPS_SHOT = "$Out\app-playing.png"; $env:CLIPS_DELAY = "4"; $env:CLIPS_OPEN = "0"; $env:CLIPS_SHOT_AFTER = "40"
+$gui = Start-Process $exe -PassThru -RedirectStandardError "$Out\app.log"
+Remove-Item Env:CLIPS_SHOT, Env:CLIPS_DELAY, Env:CLIPS_OPEN, Env:CLIPS_SHOT_AFTER
+Start-Sleep 12
+Check (-not $rec.HasExited) "recorder keeps running"
+$second = Start-Process $exe -ArgumentList "--recorder" -PassThru -Wait
+Check ($second.ExitCode -eq 0) "a second recorder exits (one instance)"
+
+# Drag the playing video out of Clips onto another app (a Windows Forms drop target, like Discord or Explorer).
+$dropScript = @"
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+`$f = New-Object Windows.Forms.Form; `$f.Text = 'Drop here'; `$f.TopMost = `$true; `$f.AllowDrop = `$true; `$f.StartPosition = 'Manual'
+`$s = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea; `$f.Size = New-Object Drawing.Size(300, 220); `$f.Location = New-Object Drawing.Point((`$s.Right - 320), (`$s.Bottom - 240))
+`$f.Add_DragEnter({ if (`$_.Data.GetDataPresent('FileDrop')) { `$_.Effect = 'Copy' } })
+`$f.Add_DragDrop({ Set-Content '$Out\dropped.txt' (`$_.Data.GetData('FileDrop') -join "``n"); `$f.Close() })
+`$t = New-Object Windows.Forms.Timer; `$t.Interval = 30000; `$t.Add_Tick({ `$f.Close() }); `$t.Start()
+[Windows.Forms.Application]::Run(`$f)
+"@
+Set-Content "$Out\droptarget.ps1" $dropScript
+$drop = Start-Process powershell.exe -ArgumentList "-NoProfile", "-STA", "-File", "$Out\droptarget.ps1" -PassThru
+Start-Sleep 3
+$h = (Get-Process -Id $gui.Id).MainWindowHandle
+$r = New-Object Mouse+RECT; [void][Mouse]::GetWindowRect($h, [ref]$r); [void][Mouse]::SetForegroundWindow($h)
+$sa = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+Start-Sleep 1
+[Mouse]::Drag([int](($r.L + $r.R) / 2 + 60), [int]($r.T + ($r.B - $r.T) * 0.4), $sa.Right - 170, $sa.Bottom - 110)
+Start-Sleep 2
+Screen "after-drag"
+$dropped = Get-Content "$Out\dropped.txt" -ErrorAction SilentlyContinue
+Check ($dropped -like "*moving.mp4") "dragging the video drops the clip file into another app ($dropped)"
+if (-not $drop.HasExited) { $drop.Kill() }
+
+if ($Audio) {
+  # 440 Hz from a renamed copy of PowerShell (desktop sound), 880 Hz from Windows PowerShell (its own track).
+  Copy-Item "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" "$Out\tonebox.exe"
+  $a = Tone 440 4 "$Out\tonebox.exe"; $b = Tone 880 4 "powershell.exe"
+  Start-Sleep 5
+}
+Screen "desktop-with-tray"
+[Keys]::Chord(0x12, 0x78)   # Alt+F9: save a clip
+Start-Sleep 6
+$cli = Start-Process $exe -ArgumentList "--save" -PassThru -Wait -RedirectStandardOutput "$Out\cli-save.txt"
+Check ($cli.ExitCode -eq 0) "clips --save works ($(Get-Content "$Out\cli-save.txt"))"
+[Keys]::Chord(0x12, 0x7A)   # Alt+F11: start recording
+Start-Sleep 5
+[Keys]::Chord(0x12, 0x7A)   # and stop
+Start-Sleep 6
+# Quit through the pipe like the app does when Instant Replay is turned off.
+$pipe = New-Object IO.Pipes.NamedPipeClientStream ".", "clips-recorder", ([IO.Pipes.PipeDirection]::InOut)
+$pipe.Connect(5000); $sw = New-Object IO.StreamWriter($pipe); $sw.AutoFlush = $true; $sw.WriteLine("quit")
+$reply = (New-Object IO.StreamReader($pipe)).ReadLine(); $pipe.Dispose()
+Check ($reply -like "ok*") "pipe answers ($reply)"
+Check ($rec.WaitForExit(15000)) "recorder quits on request"
+if (-not $gui.WaitForExit(60000)) { $gui.Kill() }
+Check (Test-Path "$Out\app-playing.png") "app screenshot"
+Get-Content "$Out\recorder.log" | Write-Host
+
+# The files.
+$saved = @(Get-ChildItem -Recurse $clips -File -Filter "Clip_*.mp4")
+$recs = @(Get-ChildItem -Recurse $clips -File -Filter "Recording_*.mp4")
+Check ($saved.Count -eq 2) "two clips saved (hotkey + command line): $($saved.Count)"
+Check ($recs.Count -eq 1) "one recording: $($recs.Count)"
+Check (-not (Get-ChildItem "$clips\.incoming" -File -ErrorAction SilentlyContinue)) "no leftovers in .incoming"
+foreach ($f in $saved + $recs) {
+  $p = $f.FullName
+  $streams = @(Probe $p "stream=codec_type,codec_name")
+  $dur = [double](Probe $p "format=duration")
+  $frames = [int](& "$Bundle\bin\ffprobe.exe" -v error -count_packets -select_streams v:0 -show_entries stream=nb_read_packets -of csv=p=0 $p)
+  $names = (Get-Content "$($p):clips.tracks" -ErrorAction SilentlyContinue) -join " | "
+  Write-Host "$($f.Name): $([math]::Round($dur,2)) s, $frames frames ($([math]::Round($frames / [math]::Max($dur, 0.1)))/s), streams: $($streams -join ', '), tracks: $names"
+  Check ($streams[0] -eq "h264,video") "$($f.Name) has H.264 video"
+  Check (@($streams | Where-Object { $_ -eq "aac,audio" }).Count -eq 2) "$($f.Name) has 2 AAC tracks (desktop + PowerShell)"
+  Check ($names -eq "Desktop | powershell" -or $names -like "* | powershell") "$($f.Name) track names stored ($names)"
+  Check ($frames / [math]::Max($dur, 0.1) -ge 20) "$($f.Name) frame rate"
+  & "$Bundle\bin\ffmpeg.exe" -v error -y -ss ([math]::Max($dur - 2, 0)) -i $p -frames:v 1 -vf scale=640:-2 "$Out\frame-$($f.BaseName).png"
+}
+if ($saved.Count) {
+  $first = ($saved | Sort-Object Name)[0].FullName
+  $d = [double](Probe $first "format=duration")
+  Check ($d -ge 13 -and $d -le 18) "hotkey clip is about 15 s ($([math]::Round($d, 2)))"
+  if ($Audio) {
+    $desk440 = Level $first 0 440; $desk880 = Level $first 0 880; $app880 = Level $first 1 880; $app440 = Level $first 1 440
+    Write-Host "desktop track: 440 Hz $desk440 dB, 880 Hz $desk880 dB; PowerShell track: 880 Hz $app880 dB, 440 Hz $app440 dB"
+    Check ($desk440 -gt -30) "desktop track has the desktop tone"
+    Check ($app880 -gt -30) "PowerShell track has its tone"
+    Check ($desk880 -lt $desk440 - 20) "PowerShell's tone is left out of the desktop track"
+    Check ($app440 -lt $app880 - 20) "the desktop tone is not on PowerShell's track"
+  }
+}
+
+if ($Installer) {
+  $app = "$env:LOCALAPPDATA\Programs\Clips"
+  Start-Process (Resolve-Path $Installer).Path -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER" -Wait
+  Check (Test-Path "$app\bin\clips.exe") "installer puts Clips in $app"
+  Check (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Clips.lnk") "Start menu shortcut"
+  $env:CLIPS_SHOT = "$Out\installed-app.png"; $env:CLIPS_DELAY = "4"; $env:CLIPS_SHOT_AFTER = "2"
+  $i = Start-Process "$app\bin\clips.exe" -PassThru -Wait
+  Remove-Item Env:CLIPS_SHOT
+  Check (Test-Path "$Out\installed-app.png") "installed app starts"
+  $un = Get-ChildItem "$app\unins*.exe" | Select-Object -First 1
+  Start-Process $un.FullName -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait
+  Start-Sleep 3
+  Check (-not (Test-Path $app)) "uninstall removes everything"
+}
+
+Get-Process clips, gdbus -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$Bundle*" } | Stop-Process -Force
+if ($fails.Count) { Write-Host "`n$($fails.Count) FAILED:`n  $($fails -join "`n  ")"; exit 1 }
+Write-Host "`nall checks passed"

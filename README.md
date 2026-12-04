@@ -1,6 +1,7 @@
 # Clips
 
-A native GTK4 / libadwaita clip library, instant-replay recorder and clip editor for Linux, written in Rust.
+A native GTK4 / libadwaita clip library, instant-replay recorder and clip editor for Linux and Windows (x64 and
+ARM64), written in Rust.
 
 - **Library**: every game clip in your folders, grouped by game, sorted by date, name, duration, size or game,
   with search, favorites and hiding. Dates come from file names (SteelSeries, GPU Screen Recorder, NVIDIA, OBS,
@@ -31,7 +32,29 @@ Editor: Space or K play/pause, S split at the playhead, Delete remove piece, Alt
 J/L or Shift+←/→ 5 s, Home/End, Ctrl+Z / Ctrl+Shift+Z undo/redo, Ctrl+E export. Double-click a volume
 percentage to reset it to 100%.
 
-## Requirements
+## Windows
+
+Download `Clips-…-windows-x64-setup.exe` (Intel/AMD) or `…-arm64-setup.exe` (Snapdragon) from
+[Releases](https://github.com/apeirs/clips/releases), or a portable zip. It installs for your user only (no admin)
+and brings everything it needs (GTK, GStreamer, ffmpeg). Windows 10 2004 or newer.
+
+- **Instant replay** runs as a small background process (`clips.exe --recorder`) with an icon in the
+  notification area (right-click: save, record, open Clips, stop) and starts when you sign in while it's on. It
+  records your main screen with Desktop Duplication and the GPU's H.264 encoder (NVIDIA, Intel, AMD, Qualcomm
+  through Media Foundation; x264 when there is none). Sound comes from WASAPI: the desktop track is everything
+  except the apps you put on their own track, each of those is captured by process tree (Windows 10 2004+), and
+  the microphone on its own. The shortcuts are global hotkeys; one another app already owns is reported.
+- Pick apps for their own track by program name (Discord, Spotify, a game) from what has sound open.
+- Track names are stored in an NTFS stream on the clip (`clip.mp4:clips.tracks`).
+- Data: `%LOCALAPPDATA%\clips\` (library.json, thumbnails and filmstrips in `cache\`).
+- While the screen is locked or a UAC prompt shows, Windows lets nobody capture it; replay resumes by itself.
+
+Build (from an MSYS2 CLANG64 or CLANGARM64 shell's packages, with Rust's `*-pc-windows-gnullvm` target):
+see `.github/workflows/build.yml`, which builds both architectures, packs them (`windows/bundle.sh`,
+`windows/clips.iss`) and runs `windows/smoke.ps1`, an end-to-end test on a real desktop (screen capture,
+hotkeys, recording, per-app audio split, install and uninstall).
+
+## Requirements (Linux)
 
 GTK 4.14+, libadwaita 1.6+, GStreamer (base, good, and a decoder such as gst-libav), `ffmpeg` and `ffprobe` on
 PATH. Recording needs the GPU Screen Recorder Flatpak (`com.dec05eba.gpu_screen_recorder`), PipeWire and a
@@ -46,7 +69,7 @@ GNOME session (portal capture, custom shortcuts).
 On immutable systems without GTK headers, build in a toolbox/distrobox with `gtk4-devel`, `libadwaita-devel`,
 `gstreamer1-devel` and `gstreamer1-plugins-base-devel`.
 
-## Files
+## Files (Linux)
 
 - Library state (folders, favorites, hidden, games, recorder and export settings): `~/.local/share/clips/library.json`
 - Game icons (optional): `~/.local/share/clips/art/<Game>.png`
@@ -57,9 +80,10 @@ On immutable systems without GTK headers, build in a toolbox/distrobox with `gtk
 ## Headless screenshots
 
 Start `weston --backend=headless --socket=wl-clips`, then run with `WAYLAND_DISPLAY=wl-clips CLIPS_SHOT=out.png`
-and optionally `CLIPS_SECTION=<game>`, `CLIPS_OPEN=<n>`, `CLIPS_EDIT=1`, `CLIPS_EXPORT=1`, `CLIPS_EDIT_FILE=<path>`,
+(on Windows just `CLIPS_SHOT`) and optionally `CLIPS_SECTION=<game>`, `CLIPS_OPEN=<n>`, `CLIPS_EDIT=1`, `CLIPS_EXPORT=1`, `CLIPS_EDIT_FILE=<path>`,
 `CLIPS_SETTINGS=1`, `CLIPS_SILENT=1` (no sound), `CLIPS_DELAY` / `CLIPS_SHOT_AFTER` (seconds).
-For mouse tests, run under `Xvfb` with `GDK_BACKEND=x11` and drive it with `xdotool` (input is handled about
+`CLIPS_GST_PLAYER=1` uses the Windows player on Linux; `CLIPS_TEST_SCREEN=1` records a test picture instead of
+the screen (Windows recorder on a locked or headless machine). For mouse tests, run under `Xvfb` with `GDK_BACKEND=x11` and drive it with `xdotool` (input is handled about
 7 s after launch).
 
 ## License
