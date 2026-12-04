@@ -8,6 +8,7 @@ mod media;
 mod platform;
 mod recorder;
 mod thumb;
+mod update;
 mod window;
 
 use adw::prelude::*;
@@ -93,11 +94,44 @@ fn main() -> glib::ExitCode {
         Some("--record") => return glib::ExitCode::from(recorder::toggle_record(&library::Store::load().recorder) as u8),
         #[cfg(windows)]
         Some("--recorder") => return glib::ExitCode::from(recorder::run_recorder() as u8),
+        Some("--version") => {
+            println!("Clips {}", env!("CARGO_PKG_VERSION"));
+            return glib::ExitCode::SUCCESS;
+        }
+        Some("--update") => {
+            return match update::check().and_then(|r| r.map(|r| update::prepare(&r)).transpose()) {
+                Ok(None) => {
+                    println!("Clips {} is the latest version", update::current());
+                    glib::ExitCode::SUCCESS
+                }
+                Ok(Some(update::Prepared::Installed(v))) => {
+                    println!("Clips {v} is installed and runs from the next start");
+                    glib::ExitCode::SUCCESS
+                }
+                Ok(Some(update::Prepared::Ready(v))) => {
+                    println!("Clips {v} is downloaded and installs when Clips opens or closes");
+                    glib::ExitCode::SUCCESS
+                }
+                Ok(Some(update::Prepared::Manual(v))) => {
+                    println!("Clips {v} is out: {}", update::RELEASES);
+                    glib::ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Couldn't update: {e}");
+                    glib::ExitCode::FAILURE
+                }
+            };
+        }
         Some("--game") => {
             println!("{}", recorder::running_game().unwrap_or_else(|| "(none)".into()));
             return glib::ExitCode::SUCCESS;
         }
         _ => {}
+    }
+    // An update downloaded last time installs now and opens Clips again.
+    #[cfg(windows)]
+    if update::install_pending(&library::Store::load()) {
+        return glib::ExitCode::SUCCESS;
     }
     // The editor's preview runs its own GStreamer pipeline.
     if let Err(e) = gstreamer::init() {

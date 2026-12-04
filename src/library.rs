@@ -53,6 +53,9 @@ pub struct Store {
     /// Last export choices.
     #[serde(default)]
     pub export: crate::export::Settings,
+    /// Settings → Updates → "Update Automatically" is off.
+    #[serde(default)]
+    pub manual_updates: bool,
     /// Settings version, for one-time upgrades in `load`.
     #[serde(default)]
     pub version: u32,

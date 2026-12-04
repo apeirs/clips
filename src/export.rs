@@ -124,7 +124,9 @@ impl Format {
 
 pub const HEIGHTS: [(u32, &str); 7] = [(0, "Original"), (2160, "2160p (4K)"), (1440, "1440p"), (1080, "1080p"), (720, "720p"), (480, "480p"), (360, "360p")];
 pub const RATES: [(u32, &str); 6] = [(0, "Original"), (120, "120 fps"), (60, "60 fps"), (30, "30 fps"), (24, "24 fps"), (15, "15 fps")];
-pub const QUALITIES: [&str; 4] = ["Best", "High", "Medium", "Low"];
+pub const QUALITIES: [&str; 5] = ["Best", "High", "Medium", "Low", "Custom"];
+/// The quality choice that uses `Settings::crf`.
+pub const CUSTOM_QUALITY: usize = 4;
 pub const SPEEDS: [&str; 3] = ["Fast", "Balanced", "Smallest File"];
 pub const AUDIO_MODES: [&str; 3] = ["Mix Into One Track", "Keep Tracks Separate", "No Sound"];
 pub const AUDIO_KBPS: [u32; 6] = [96, 128, 160, 192, 256, 320];
@@ -144,7 +146,13 @@ pub struct Settings {
     pub audio_mode: usize,
     pub audio_kbps: u32,
     pub normalize: bool,
+    /// Loudness target for `normalize`, LUFS.
+    pub lufs: f64,
     pub fade: bool,
+    /// Fade length in seconds.
+    pub fade_secs: f64,
+    /// Custom quality: CRF on the H.264 scale (lower is better), shifted per codec like the presets.
+    pub crf: u32,
     pub gpu: bool,
     pub dir: Option<PathBuf>,
 }
@@ -162,7 +170,10 @@ impl Default for Settings {
             audio_mode: 0,
             audio_kbps: 192,
             normalize: false,
+            lufs: -16.0,
             fade: false,
+            fade_secs: 0.5,
+            crf: 21,
             gpu: false,
             dir: None,
         }
@@ -232,8 +243,8 @@ pub fn estimate_mb(s: &Settings, job: &Job) -> f64 {
     }
     let (w, h) = out_size(s, job);
     let px = w as f64 * h as f64 * out_fps(s, job);
-    // Bits per pixel of typical game footage at each quality, for H.264; other codecs need less.
-    let bpp = [0.11, 0.065, 0.04, 0.025][s.quality.min(3)];
+    // Bits per pixel of typical game footage for H.264 (0.11 at CRF 17, halving every 6); other codecs need less.
+    let bpp = if f == Format::Gif { 0.065 } else { 0.11 * 2f64.powf((17.0 - base_crf(s) as f64) / 6.0) };
     let codec = match f {
         Format::Mp4Hevc => 0.6,
         Format::Mp4Av1 => 0.5,
@@ -244,8 +255,16 @@ pub fn estimate_mb(s: &Settings, job: &Job) -> f64 {
     (px * bpp * codec / 1000.0 + audio) * dur / 8000.0
 }
 
+/// CRF on the H.264 scale for the chosen quality.
+fn base_crf(s: &Settings) -> u32 {
+    match s.quality {
+        CUSTOM_QUALITY => s.crf.min(51),
+        q => [17, 21, 25, 29][q.min(3)],
+    }
+}
+
 fn crf(s: &Settings) -> u32 {
-    let base = [17, 21, 25, 29][s.quality.min(3)];
+    let base = base_crf(s);
     match s.format() {
         Format::Mp4Hevc => base + 3,
         Format::Mp4Av1 => base + 10,
@@ -389,8 +408,8 @@ fn filter_graph(s: &Settings, job: &Job) -> (String, bool, usize) {
     // Finishing touches on the joined result.
     if v == 1 {
         let mut chain = vec![];
-        if s.fade && total > 1.5 {
-            chain.push(format!("fade=t=in:st=0:d=0.5,fade=t=out:st={:.3}:d=0.5", total - 0.5));
+        if let Some(d) = fade(s, total) {
+            chain.push(format!("fade=t=in:st=0:d={d:.3},fade=t=out:st={:.3}:d={d:.3}", total - d));
         }
         if f == Format::Gif {
             chain.push("split[g1][g2];[g1]palettegen=stats_mode=diff[pal];[g2][pal]paletteuse=dither=bayer:bayer_scale=4".into());
@@ -404,16 +423,21 @@ fn filter_graph(s: &Settings, job: &Job) -> (String, bool, usize) {
     for i in 0..n_audio {
         let mut chain = vec![];
         if s.normalize {
-            chain.push("loudnorm=I=-16:TP=-1.5:LRA=11".to_string());
+            chain.push(format!("loudnorm=I={:.1}:TP=-1.5:LRA=11", s.lufs.clamp(-70.0, -5.0)));
         }
-        if s.fade && total > 1.5 {
-            chain.push(format!("afade=t=in:st=0:d=0.5,afade=t=out:st={:.3}:d=0.5", total - 0.5));
+        if let Some(d) = fade(s, total) {
+            chain.push(format!("afade=t=in:st=0:d={d:.3},afade=t=out:st={:.3}:d={d:.3}", total - d));
         }
         chain.push("aresample=48000".into());
         g += &format!("[ac{i}]{}[aout{i}];", chain.join(","));
     }
     g.pop();
     (g, v == 1, n_audio)
+}
+
+/// Fade length, if the export fades: never more than a third of it.
+fn fade(s: &Settings, total: f64) -> Option<f64> {
+    (s.fade && total > 0.3).then(|| s.fade_secs.clamp(0.05, total / 3.0))
 }
 
 /// Full ffmpeg argument lists (one per pass) for exporting `job` to `out`.
@@ -564,6 +588,64 @@ pub fn add_file_drag_with_icon(widget: &impl IsA<gtk::Widget>, path: impl Fn() -
 }
 
 /// A card for a finished file: drag it anywhere, or open its folder.
+/// A number row with quick picks beside it; any value in range can be typed.
+pub fn spin_row(title: &str, value: f64, range: (f64, f64), step: f64, digits: u32, picks: &[(f64, &str)]) -> adw::SpinRow {
+    let row = adw::SpinRow::builder()
+        .title(title)
+        .adjustment(&gtk::Adjustment::new(value.clamp(range.0, range.1), range.0, range.1, step, step * 10.0, 0.0))
+        .digits(digits)
+        .numeric(true)
+        .build();
+    if picks.is_empty() {
+        return row;
+    }
+    let chips = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    chips.set_valign(gtk::Align::Center);
+    chips.set_halign(gtk::Align::End);
+    chips.set_margin_end(6);
+    for (v, label) in picks {
+        let b = gtk::Button::builder().label(*label).css_classes(["flat", "pill-small"]).build();
+        let (r, v) = (row.clone(), *v);
+        b.connect_clicked(move |_| r.set_value(v));
+        chips.append(&b);
+    }
+    row.add_suffix(&chips);
+    // Picks left of the number, so the numbers line up at the right edge in every row.
+    fn find_spin(w: &gtk::Widget) -> Option<gtk::Widget> {
+        if w.is::<gtk::SpinButton>() {
+            return Some(w.clone());
+        }
+        let mut c = w.first_child();
+        while let Some(child) = c {
+            if let Some(s) = find_spin(&child) {
+                return Some(s);
+            }
+            c = child.next_sibling();
+        }
+        None
+    }
+    if let Some(spin) = find_spin(row.upcast_ref()) {
+        let mut w: gtk::Widget = chips.upcast();
+        while let Some(p) = w.parent() {
+            if Some(&p) == spin.parent().as_ref() {
+                w.set_halign(gtk::Align::End);
+                w.set_hexpand(true);
+                spin.set_hexpand(false);
+                w.insert_before(&p, Some(&spin));
+                break;
+            }
+            w = p;
+        }
+    }
+    row
+}
+
+/// Index of `v` in a preset list, or the "Custom" entry after the presets.
+fn preset_or_custom(values: impl Iterator<Item = u32>, v: u32) -> usize {
+    let values: Vec<u32> = values.collect();
+    values.iter().position(|x| *x == v).unwrap_or(values.len())
+}
+
 pub fn file_chip(path: &Path) -> gtk::Widget {
     let b = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     b.add_css_class("file-chip");
@@ -649,6 +731,10 @@ fn run(passes: Vec<Vec<String>>, total: f64, child: Arc<Mutex<Option<Child>>>, t
 pub fn dialog(parent: &impl IsA<gtk::Widget>, job: Job, name: String, settings: Rc<RefCell<Settings>>, save: Rc<dyn Fn()>, done: Rc<dyn Fn(PathBuf)>) {
     let job = Rc::new(job);
     let dialog = adw::Dialog::builder().title("Export").content_width(560).content_height(760).build();
+    // Headless screenshots of the whole form.
+    if let Some(h) = std::env::var("CLIPS_DIALOG_HEIGHT").ok().and_then(|h| h.parse().ok()) {
+        dialog.set_content_height(h);
+    }
     let s0 = settings.borrow().clone();
 
     let page = adw::PreferencesPage::new();
@@ -667,16 +753,25 @@ pub fn dialog(parent: &impl IsA<gtk::Widget>, job: Job, name: String, settings: 
     let orig = src.map_or("Original".to_string(), |s| format!("Original ({}×{})", s.width, s.height));
     let mut heights: Vec<String> = HEIGHTS.iter().map(|h| h.1.to_string()).collect();
     heights[0] = orig;
-    let height_row = combo("Resolution", &heights.iter().map(String::as_str).collect::<Vec<_>>(), HEIGHTS.iter().position(|h| h.0 == s0.height).unwrap_or(0));
+    heights.push("Custom".into());
+    let height_row = combo("Resolution", &heights.iter().map(String::as_str).collect::<Vec<_>>(), preset_or_custom(HEIGHTS.iter().map(|h| h.0), s0.height));
+    let custom_h = if s0.height == 0 { src.map_or(1080, |s| s.height) } else { s0.height };
+    let height_spin = spin_row("Height in Pixels", custom_h as f64, (64.0, 4320.0), 2.0, 0, &[]);
+    height_spin.set_subtitle("The width follows the clip's shape");
     let mut rates: Vec<String> = RATES.iter().map(|r| r.1.to_string()).collect();
     rates[0] = src.map_or("Original".into(), |s| format!("Original ({:.0} fps)", s.fps));
-    let fps_row = combo("Frame Rate", &rates.iter().map(String::as_str).collect::<Vec<_>>(), RATES.iter().position(|r| r.0 == s0.fps).unwrap_or(0));
+    rates.push("Custom".into());
+    let fps_row = combo("Frame Rate", &rates.iter().map(String::as_str).collect::<Vec<_>>(), preset_or_custom(RATES.iter().map(|r| r.0), s0.fps));
+    let custom_fps = if s0.fps == 0 { src.map_or(60.0, |s| s.fps.round()) } else { s0.fps as f64 };
+    let fps_spin = spin_row("Frames per Second", custom_fps, (1.0, 240.0), 1.0, 0, &[]);
     let speed_row = combo("Encoding", &SPEEDS, s0.speed.min(2));
     speed_row.set_subtitle("Slower encoding makes smaller files at the same quality");
     let gpu_row = adw::SwitchRow::builder().title("Use the Graphics Card").subtitle("Much faster export with NVIDIA NVENC").active(s0.gpu).build();
     gpu_row.set_visible(false);
     video_group.add(&height_row);
+    video_group.add(&height_spin);
     video_group.add(&fps_row);
+    video_group.add(&fps_spin);
     video_group.add(&speed_row);
     video_group.add(&gpu_row);
     page.add(&video_group);
@@ -712,10 +807,13 @@ pub fn dialog(parent: &impl IsA<gtk::Widget>, job: Job, name: String, settings: 
         presets.append(&b);
     }
     target_row.add_prefix(&presets);
-    let quality_row = combo("Quality", &QUALITIES, s0.quality.min(3));
+    let quality_row = combo("Quality", &QUALITIES, s0.quality.min(CUSTOM_QUALITY));
+    let crf_spin = spin_row("Quality Level (CRF)", s0.crf as f64, (0.0, 51.0), 1.0, 0, &[]);
+    crf_spin.set_subtitle("Lower is sharper and bigger. Best is 17, Low 29");
     size_group.add(&limit_row);
     size_group.add(&target_row);
     size_group.add(&quality_row);
+    size_group.add(&crf_spin);
     page.add(&size_group);
 
     // Audio
@@ -723,16 +821,24 @@ pub fn dialog(parent: &impl IsA<gtk::Widget>, job: Job, name: String, settings: 
     let audible = job.tracks.iter().filter(|t| t.audible()).count();
     let mode_row = combo("Audio Tracks", &AUDIO_MODES, s0.audio_mode.min(2));
     mode_row.set_subtitle(&format!("{audible} of {} tracks are on in the mixer", job.tracks.len()));
-    let kbps_row = combo("Audio Quality", &AUDIO_KBPS.iter().map(|k| format!("{k} kbit/s")).collect::<Vec<_>>().iter().map(String::as_str).collect::<Vec<_>>(), AUDIO_KBPS.iter().position(|k| *k == s0.audio_kbps).unwrap_or(3));
-    let norm_row = adw::SwitchRow::builder().title("Even Out Loudness").subtitle("Normalize to streaming loudness (−16 LUFS)").active(s0.normalize).build();
+    let kbps_labels: Vec<String> = AUDIO_KBPS.iter().map(|k| format!("{k} kbit/s")).chain(["Custom".to_string()]).collect();
+    let kbps_row = combo("Audio Quality", &kbps_labels.iter().map(String::as_str).collect::<Vec<_>>(), preset_or_custom(AUDIO_KBPS.into_iter(), s0.audio_kbps));
+    let kbps_spin = spin_row("Audio Bitrate (kbit/s)", s0.audio_kbps as f64, (16.0, 512.0), 8.0, 0, &[]);
+    let norm_row = adw::SwitchRow::builder().title("Even Out Loudness").subtitle("Normalize every clip to the same loudness").active(s0.normalize).build();
+    let lufs_spin = spin_row("Target Loudness (LUFS)", s0.lufs, (-40.0, -5.0), 1.0, 0, &[(-14.0, "−14"), (-16.0, "−16"), (-23.0, "−23")]);
+    lufs_spin.set_subtitle("YouTube and Spotify use −14, podcasts −16, TV −23");
     audio_group.add(&mode_row);
     audio_group.add(&kbps_row);
+    audio_group.add(&kbps_spin);
     audio_group.add(&norm_row);
+    audio_group.add(&lufs_spin);
     page.add(&audio_group);
 
     let extra = adw::PreferencesGroup::builder().title("Finish").build();
-    let fade_row = adw::SwitchRow::builder().title("Fade In and Out").subtitle("Half a second of fade at the start and the end").active(s0.fade).build();
+    let fade_row = adw::SwitchRow::builder().title("Fade In and Out").subtitle("From black and silence at the start, to them at the end").active(s0.fade).build();
+    let fade_spin = spin_row("Fade Length (seconds)", s0.fade_secs, (0.1, 10.0), 0.1, 1, &[(0.5, "0.5"), (1.0, "1"), (2.0, "2")]);
     extra.add(&fade_row);
+    extra.add(&fade_spin);
     page.add(&extra);
 
     // Save
@@ -799,32 +905,46 @@ pub fn dialog(parent: &impl IsA<gtk::Widget>, job: Job, name: String, settings: 
             norm_row.clone(),
             fade_row.clone(),
         );
+        let (height_spin, fps_spin, crf_spin, kbps_spin, lufs_spin, fade_spin) = (height_spin.clone(), fps_spin.clone(), crf_spin.clone(), kbps_spin.clone(), lufs_spin.clone(), fade_spin.clone());
         let (settings, job, estimate, video_group, size_group, audio_group, dir, name_row) =
             (settings.clone(), job.clone(), estimate.clone(), video_group.clone(), size_group.clone(), audio_group.clone(), dir.clone(), name_row.clone());
         Rc::new(move || {
             let mut s = settings.borrow_mut();
             s.format = format_row.selected() as usize;
-            s.height = HEIGHTS[height_row.selected() as usize % HEIGHTS.len()].0;
-            s.fps = RATES[fps_row.selected() as usize % RATES.len()].0;
+            let custom_h = height_row.selected() as usize >= HEIGHTS.len();
+            s.height = if custom_h { (height_spin.value() / 2.0).round() as u32 * 2 } else { HEIGHTS[height_row.selected() as usize].0 };
+            let custom_fps = fps_row.selected() as usize >= RATES.len();
+            s.fps = if custom_fps { fps_spin.value().round() as u32 } else { RATES[fps_row.selected() as usize].0 };
             s.speed = speed_row.selected() as usize;
             s.gpu = gpu_row.is_visible() && gpu_row.is_active();
             s.limit_size = limit_row.is_active();
             s.target_mb = target_row.value();
             s.quality = quality_row.selected() as usize;
+            s.crf = crf_spin.value().round() as u32;
             s.audio_mode = mode_row.selected() as usize;
-            s.audio_kbps = AUDIO_KBPS[kbps_row.selected() as usize % AUDIO_KBPS.len()];
+            let custom_kbps = kbps_row.selected() as usize >= AUDIO_KBPS.len();
+            s.audio_kbps = if custom_kbps { kbps_spin.value().round() as u32 } else { AUDIO_KBPS[kbps_row.selected() as usize] };
             s.normalize = norm_row.is_active();
+            s.lufs = lufs_spin.value();
             s.fade = fade_row.is_active();
+            s.fade_secs = fade_spin.value();
+            height_spin.set_visible(custom_h);
+            fps_spin.set_visible(custom_fps);
+            lufs_spin.set_visible(s.normalize);
+            fade_spin.set_visible(s.fade);
             s.dir = Some(dir.borrow().clone());
             let f = s.format();
             format_row.set_subtitle(FORMATS[f.index()].2);
             video_group.set_visible(f.has_video());
             audio_group.set_visible(f.has_audio());
-            size_group.set_visible(f != Format::Wav);
+            // Size and quality are about the picture; GIF's is set by its palette.
+            size_group.set_visible(f.has_video() && f != Format::Gif);
             limit_row.set_visible(f != Format::Gif && f.has_video());
             target_row.set_visible(s.limit_size && f != Format::Gif && f.has_video());
-            quality_row.set_visible(!(s.limit_size && f.has_video()) || f == Format::Gif);
+            quality_row.set_visible(!s.limit_size);
+            crf_spin.set_visible(!s.limit_size && s.quality == CUSTOM_QUALITY);
             kbps_row.set_visible(f != Format::Wav && s.audio_mode != 2);
+            kbps_spin.set_visible(kbps_row.is_visible() && custom_kbps);
             mode_row.set_visible(f.has_video());
             speed_row.set_visible(f.has_video() && f != Format::Gif);
             // Keep the file name's extension in step with the format.
@@ -859,8 +979,10 @@ pub fn dialog(parent: &impl IsA<gtk::Widget>, job: Job, name: String, settings: 
         let r = read.clone();
         row.connect_active_notify(move |_| r());
     }
-    let r = read.clone();
-    target_row.connect_value_notify(move |_| r());
+    for row in [&target_row, &height_spin, &fps_spin, &crf_spin, &kbps_spin, &lufs_spin, &fade_spin] {
+        let r = read.clone();
+        row.connect_value_notify(move |_| r());
+    }
     read();
 
     let (d, dir2, row2, r) = (dialog.clone(), dir.clone(), dir_row.clone(), read.clone());
@@ -1105,5 +1227,40 @@ mod ffmpeg_tests {
                 }
             }
         }
+    }
+    /// Custom values instead of presets: odd size, frame rate, CRF, fade, loudness and audio bitrate.
+    #[test]
+    #[ignore]
+    fn custom_values() {
+        let dir = std::env::temp_dir().join("clips-export-custom");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.mp4");
+        make(&a, &[440], 6);
+        let job = Job { sources: vec![probe(&a).unwrap()], segments: vec![Segment { src: 0, start: 0.0, end: 6.0 }], tracks: vec![Track { name: "Game".into(), volume: 1.0, muted: false }] };
+        let loudness = |path: &Path| -> f64 {
+            let o = Command::new("ffmpeg").args(["-hide_banner", "-i"]).arg(path).args(["-af", "ebur128", "-f", "null", "-"]).output().unwrap();
+            let err = String::from_utf8_lossy(&o.stderr);
+            let tail = &err[err.rfind("Integrated loudness").unwrap()..];
+            tail.split_whitespace().find_map(|w| w.parse::<f64>().ok()).unwrap()
+        };
+        let mut sizes = vec![];
+        for (crf, lufs) in [(14, -14.0), (34, -26.0)] {
+            let s = Settings { height: 300, fps: 48, quality: CUSTOM_QUALITY, crf, normalize: true, lufs, fade: true, fade_secs: 1.5, audio_kbps: 72, speed: 0, ..Settings::default() };
+            let out = dir.join(format!("crf{crf}.mp4"));
+            let args = command(&s, &job, &out, &dir.join("log")).remove(0);
+            let joined = args.join(" ");
+            assert!(joined.contains(&format!("-crf {crf}")) && joined.contains("d=1.500") && joined.contains("-b:a 72k"), "{joined}");
+            let o = Command::new("ffmpeg").args(&args).output().unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+            let p = probe(&out).unwrap();
+            assert_eq!((p.width, p.height), (534, 300));
+            assert!((p.fps - 48.0).abs() < 0.01, "fps {}", p.fps);
+            let l = loudness(&out);
+            println!("crf {crf}: {:.0} kB, {l:.1} LUFS", std::fs::metadata(&out).unwrap().len() as f64 / 1e3);
+            assert!((l - lufs).abs() < 2.0, "loudness {l}, want {lufs}");
+            sizes.push(std::fs::metadata(&out).unwrap().len());
+        }
+        assert!(sizes[0] > sizes[1] * 2, "lower CRF must be much bigger: {sizes:?}");
     }
 }

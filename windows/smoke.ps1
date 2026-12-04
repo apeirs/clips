@@ -227,6 +227,29 @@ if ($Installer) {
   $null = Run "$app\bin\clips.exe" $null 60
   Remove-Item Env:CLIPS_SHOT
   Check (Test-Path "$Out\installed-app.png") "installed app starts"
+
+  # Updates, end to end: as an old version, the latest release is new. --update downloads it; opening
+  # Clips then installs it silently and opens the new version.
+  $env:CLIPS_UPDATE_FROM = "0.0.1"
+  $null = Run "$app\bin\clips.exe" @("--update") 300 "$Out\update.txt"
+  $updates = "$env:XDG_CACHE_HOME\clips\updates"
+  $setup = Get-ChildItem "$updates\Clips-*-windows-*-setup.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+  Check ($setup) "clips --update downloads the latest installer ($(Get-Content "$Out\update.txt" -Raw))"
+  if ($setup) {
+    $latest = $setup.Name -replace '^Clips-(.*)-windows-.*$', '$1'
+    $opened = Get-Date
+    $null = Start-Process "$app\bin\clips.exe" -PassThru -RedirectStandardError "$Out\update-app.log"
+    Remove-Item Env:CLIPS_UPDATE_FROM
+    WaitFor "the update to $latest is installed" 300 { -not (Get-ChildItem "$updates\*.exe" -ErrorAction SilentlyContinue) -and (Get-Item "$app\bin\clips.exe" -ErrorAction SilentlyContinue).VersionInfo.ProductVersion -eq $latest }
+    $gui = { Get-CimInstance Win32_Process -Filter "Name='clips.exe'" | Where-Object { $_.ExecutablePath -like "$app\*" -and $_.CommandLine -notlike "*--recorder*" -and $_.CreationDate -gt $opened } }
+    WaitFor "the new version opens" 60 { & $gui }
+    Check ((Get-Item "$app\bin\clips.exe").VersionInfo.ProductVersion -eq $latest) "Clips $latest is installed"
+    Check (& $gui) "Clips opens again after the update"
+    Check (-not (Get-ChildItem $updates -File -ErrorAction SilentlyContinue)) "the installer is cleaned up"
+    Start-Sleep 5
+    Screen "updated-app"
+    Get-Process clips, gdbus -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$app\*" } | Stop-Process -Force
+  }
   $un = Get-ChildItem "$app\unins*.exe" | Select-Object -First 1
   $null = Run $un.FullName @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") 300
   Start-Sleep 3

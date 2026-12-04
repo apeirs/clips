@@ -24,8 +24,10 @@ pub struct Recorder {
     /// Replay buffer length; a saved clip is this long.
     pub seconds: u32,
     pub fps: u32,
-    /// Quality: medium, high, very_high, ultra.
+    /// Quality: medium, high, very_high, ultra, or custom (`bitrate`).
     pub quality: String,
+    /// Video bitrate in kbit/s for the custom quality.
+    pub bitrate: u32,
     pub mic: bool,
     /// Apps recorded on their own audio track, e.g. Discord. Linux: PipeWire app names
     /// ("WEBRTC VoiceEngine"); Windows: program names ("Discord").
@@ -42,6 +44,7 @@ impl Default for Recorder {
             seconds: 60,
             fps: 60,
             quality: "very_high".into(),
+            bitrate: 25000,
             mic: false,
             // Discord voice on its own track, so a clip can be shared without the call.
             apart: vec![if cfg!(windows) { "Discord" } else { "WEBRTC VoiceEngine" }.into()],
@@ -59,9 +62,15 @@ impl Recorder {
             "medium" => 8000,
             "high" => 15000,
             "ultra" => 40000,
+            "custom" => self.bitrate.clamp(1000, 150_000),
             _ => 25000,
         }
     }
+}
+
+/// Memory the replay buffer takes at these settings, in MB (video, plus a little for sound).
+pub fn buffer_mb(r: &Recorder) -> f64 {
+    (r.kbps() as f64 + 400.0) * r.seconds as f64 / 8000.0
 }
 
 fn buffer_dir(r: &Recorder) -> PathBuf {

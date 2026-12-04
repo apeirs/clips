@@ -1,10 +1,11 @@
 // Windows resources: the icon (id 1, also used by the tray), the manifest and version info.
+#include "version.h"
 1 ICON "clips.ico"
 1 24 "clips.manifest"
 
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION CLIPS_VERSION_COMMA
+PRODUCTVERSION CLIPS_VERSION_COMMA
 FILEOS 0x40004
 FILETYPE 1
 BEGIN
@@ -14,8 +15,8 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "Clips"
       VALUE "ProductName", "Clips"
-      VALUE "FileVersion", "0.1.0"
-      VALUE "ProductVersion", "0.1.0"
+      VALUE "FileVersion", CLIPS_VERSION
+      VALUE "ProductVersion", CLIPS_VERSION
       VALUE "OriginalFilename", "clips.exe"
       VALUE "InternalName", "clips"
       VALUE "LegalCopyright", "MIT License"

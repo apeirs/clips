@@ -1,8 +1,11 @@
 ; Clips installer for Windows (Inno Setup 6.3+). Per-user, no admin rights.
-;   ISCC /DArch=arm64 /DDist=<bundle dir> windows\clips.iss     (Arch: x64 or arm64)
+;   ISCC /DAppVersion=0.2.0 /DArch=arm64 /DDist=<bundle dir> windows\clips.iss     (Arch: x64 or arm64)
+; AppVersion is the version in Cargo.toml (the workflow passes it).
 
 #define AppName "Clips"
-#define AppVersion "0.1.0"
+#ifndef AppVersion
+  #error Pass /DAppVersion=<the version in Cargo.toml>
+#endif
 #ifndef Arch
   #define Arch "x64"
 #endif

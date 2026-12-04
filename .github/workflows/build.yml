@@ -16,6 +16,19 @@ jobs:
       - run: dnf install -y gcc gtk4-devel libadwaita-devel gstreamer1-devel gstreamer1-plugins-base-devel ffmpeg-free rust cargo
       - run: cargo build --release --locked
       - run: cargo test --release --locked
+      - name: Pack
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          d=clips-$v
+          mkdir -p dist/$d/data
+          cp target/release/clips install.sh README.md LICENSE dist/$d/
+          cp data/* dist/$d/data/
+          test "$(dist/$d/clips --version)" = "Clips $v"
+          tar -C dist -czf dist/$d-linux-x86_64.tar.gz $d
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clips-linux
+          path: dist/*.tar.gz
 
   windows:
     strategy:
@@ -66,6 +79,12 @@ jobs:
           cargo test --release --locked --target ${{ matrix.target }} -- --include-ignored
           if ($LASTEXITCODE) { exit 1 }
 
+      - name: Version (from Cargo.toml)
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          "VERSION=$v" >> $env:GITHUB_ENV
+
       - name: Bundle
         shell: msys2 {0}
         run: bash windows/bundle.sh target/${{ matrix.target }}/release/clips.exe dist/Clips-${{ matrix.arch }}
@@ -76,9 +95,9 @@ jobs:
           if (-not (Get-Command iscc -ErrorAction SilentlyContinue) -and -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
           $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
           if (-not $iscc) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
-          & $iscc /Q /DArch=${{ matrix.arch }} "/DDist=$PWD\dist\Clips-${{ matrix.arch }}" "/O$PWD\dist" windows\clips.iss
+          & $iscc /Q /DAppVersion=$env:VERSION /DArch=${{ matrix.arch }} "/DDist=$PWD\dist\Clips-${{ matrix.arch }}" "/O$PWD\dist" windows\clips.iss
           if ($LASTEXITCODE) { exit 1 }
-          Compress-Archive -Path dist\Clips-${{ matrix.arch }}\* -DestinationPath dist\Clips-0.1.0-windows-${{ matrix.arch }}-portable.zip
+          Compress-Archive -Path dist\Clips-${{ matrix.arch }}\* -DestinationPath dist\Clips-$env:VERSION-windows-${{ matrix.arch }}-portable.zip
 
       - name: Sound card for the test (x64)
         if: matrix.arch == 'x64'
@@ -96,11 +115,13 @@ jobs:
           # The first sign-in screen, the WSL install prompt and an open Start menu all sit over the test's windows.
           Get-Process WWAHost, UserOOBEBroker, CloudExperienceHostBroker, wsl, StartMenuExperienceHost -ErrorAction SilentlyContinue | Stop-Process -Force
       - name: End-to-end test on the runner's desktop
-        timeout-minutes: 20
+        timeout-minutes: 25
         shell: pwsh
+        env:
+          CLIPS_GITHUB_TOKEN: ${{ github.token }}
         run: |
           $audio = '${{ steps.sound.outcome }}' -eq 'success'
-          ./windows/smoke.ps1 -Bundle dist\Clips-${{ matrix.arch }} -Out smoke -Installer dist\Clips-0.1.0-windows-${{ matrix.arch }}-setup.exe -Audio:$audio -Runner
+          ./windows/smoke.ps1 -Bundle dist\Clips-${{ matrix.arch }} -Out smoke -Installer dist\Clips-$env:VERSION-windows-${{ matrix.arch }}-setup.exe -Audio:$audio -Runner
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -130,10 +151,11 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: clips-windows-*
+          pattern: clips-*
           merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             *.exe
             *.zip
+            *.tar.gz

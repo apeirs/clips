@@ -6,7 +6,8 @@ ARM64), written in Rust.
 - **Library**: every game clip in your folders, grouped by game, sorted by date, name, duration, size or game,
   with search, favorites and hiding. Dates come from file names (SteelSeries, GPU Screen Recorder, NVIDIA, OBS,
   Roblox patterns), else from the file time. Games come from the file name, the folder, or "Set Game…".
-- **Instant replay**: keeps the last 15 s to 5 min of your screen in memory with
+- **Instant replay**: keeps the last moments of your screen in memory (any length from 5 s to an hour, any
+  frame rate from 10 to 240 fps, a quality preset or your own bitrate; Settings shows the memory it takes) with
   [GPU Screen Recorder](https://git.dec05eba.com/gpu-screen-recorder/about/) and saves it with one key, filed
   under the game that is running. A second key starts and stops a full recording. Shortcuts can be a single key
   (`F9`) or a combination (`Alt+F9`) and work in full-screen games (GNOME custom shortcuts).
@@ -19,10 +20,17 @@ ARM64), written in Rust.
   the end (button or drag and drop), and mix the audio tracks with live preview. Undo and redo for every cut.
 - **Export**: MP4 (H.264, HEVC, AV1), WebM (VP9), MKV, MOV, GIF, MP3, M4A or WAV; resolution, frame rate,
   quality or a target file size (two-pass, e.g. 10 MB for Discord), encoding speed, mixed or separate audio
-  tracks, audio bitrate, loudness normalization, fades, file name and folder. Shows the expected size before you
+  tracks, audio bitrate, loudness normalization, fades, file name and folder. Each has presets and "Custom" for
+  your own value: any height, frame rate, CRF, audio bitrate, loudness target (LUFS) and fade length. Shows the expected size before you
   export and progress while it runs. The NVIDIA encoder is offered when ffmpeg and the driver support it.
 - **Drag and drop**: drag a card, the playing video, the "Drag to Share" pill or a finished export straight into Discord,
   a chat or a folder.
+
+- **Updates**: Clips looks for a new release when it opens and installs it (Settings → Library → Updates turns
+  that off, or checks now). Windows: the installer runs silently when you close Clips, or right away from
+  "Restart". Linux: the new program replaces `~/.local/bin/clips` once it has checked that it runs on your
+  system. A portable copy or a system package only says that there is a new version. `clips --update` does the
+  same from a terminal.
 
 ## Keys
 
@@ -54,6 +62,11 @@ Build (from an MSYS2 CLANG64 or CLANGARM64 shell's packages, with Rust's `*-pc-w
 see `.github/workflows/build.yml`, which builds both architectures, packs them (`windows/bundle.sh`,
 `windows/clips.iss`) and runs `windows/smoke.ps1`, an end-to-end test on a real desktop (screen capture,
 hotkeys, recording, per-app audio split, install and uninstall).
+
+## Linux
+
+Download `clips-…-linux-x86_64.tar.gz` from [Releases](https://github.com/apeirs/clips/releases), unpack it and
+run `./install.sh` (built on current Fedora; it updates itself from then on). Or build it yourself (below).
 
 ## Requirements (Linux)
 

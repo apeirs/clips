@@ -109,6 +109,18 @@ pub fn apply(r: &Recorder, restart: bool) {
     }
 }
 
+/// Stop the recorder process (for an update); a recording in progress is finished and kept.
+pub fn stop_recorder() {
+    if is_running() {
+        let _ = request("quit");
+    }
+}
+
+/// Is a full recording in progress?
+pub fn is_recording() -> bool {
+    is_running() && request("status").is_ok_and(|s| s.contains("recording"))
+}
+
 /// `clips --save`: save the replay buffer as a clip.
 pub fn save_clip(_r: &Recorder) -> i32 {
     match request("save") {

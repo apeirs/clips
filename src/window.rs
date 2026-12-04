@@ -108,6 +108,8 @@ pub struct Ui {
     replay_icon: gtk::Image,
     replay_label: gtk::Label,
     editor: Rc<Editor>,
+    /// A recorder restart waiting for the settings to settle.
+    recorder_apply: RefCell<Option<glib::SourceId>>,
 }
 
 fn matches_search(c: &ClipObject, q: &str) -> bool {
@@ -430,6 +432,7 @@ pub fn build(app: &adw::Application) {
         replay_icon,
         replay_label,
         editor,
+        recorder_apply: RefCell::new(None),
     });
     *late.borrow_mut() = Some(Rc::downgrade(&ui));
     // Dragging the grip shares the clip that's open.
@@ -497,6 +500,17 @@ pub fn build(app: &adw::Application) {
         let mut s = u.state.borrow_mut();
         s.store.window = Some((w.default_width(), w.default_height(), w.is_maximized()));
         s.store.save();
+        drop(s);
+        u.apply_recorder_now();
+        // Windows: a downloaded update installs once Clips is closed (not during a recording).
+        #[cfg(windows)]
+        if crate::update::automatic(&u.state.borrow().store) && !crate::recorder::is_recording() {
+            if let Some(setup) = crate::update::pending() {
+                if let Err(e) = crate::update::install_and_exit(&setup, false) {
+                    eprintln!("update: {e}");
+                }
+            }
+        }
         glib::Propagation::Proceed
     });
 
@@ -515,6 +529,9 @@ pub fn build(app: &adw::Application) {
         }
     }
     ui.refresh_replay_status();
+    if crate::update::automatic(&ui.state.borrow().store) {
+        ui.check_updates(None);
+    }
     let u = Rc::downgrade(&ui);
     glib::timeout_add_seconds_local(5, move || match u.upgrade() {
         Some(u) => {
@@ -1065,6 +1082,36 @@ impl Ui {
         *self.folders_refresh.borrow_mut() = Some(fill.clone());
         let u = self.clone();
         add.connect_clicked(move |_| u.add_folder(Some(fill.clone())));
+
+        let updates = adw::PreferencesGroup::builder().title("Updates").build();
+        let auto = adw::SwitchRow::builder()
+            .title("Update Automatically")
+            .subtitle("Look for a new version when Clips opens and install it")
+            .active(!self.state.borrow().store.manual_updates)
+            .build();
+        let u = self.clone();
+        auto.connect_active_notify(move |row| {
+            let mut s = u.state.borrow_mut();
+            s.store.manual_updates = !row.is_active();
+            s.store.save();
+        });
+        let version = adw::ActionRow::builder().title("Version").subtitle(format!("Clips {}", env!("CARGO_PKG_VERSION"))).build();
+        let check = gtk::Button::builder().label("Check Now").valign(gtk::Align::Center).build();
+        let (u, row) = (self.clone(), version.clone());
+        check.connect_clicked(move |b| {
+            b.set_sensitive(false);
+            row.set_subtitle("Checking…");
+            let (row, b) = (row.clone(), b.clone());
+            u.check_updates(Some(Rc::new(move |text: &str| {
+                row.set_subtitle(text);
+                b.set_sensitive(true);
+            })));
+        });
+        version.add_suffix(&check);
+        updates.add(&auto);
+        updates.add(&version);
+        page.add(&updates);
+
         let u = self.clone();
         dialog.connect_closed(move |_| *u.folders_refresh.borrow_mut() = None);
         dialog.set_visible_page(if recording { rec_page.upcast_ref::<adw::PreferencesPage>() } else { &page });
@@ -1126,6 +1173,24 @@ impl Ui {
             s.store.save();
             s.store.recorder.clone()
         };
+        // Saved at once; the recorder restarts when the value has settled (typing "120" is one restart).
+        let instant = r.enabled != crate::recorder::is_running();
+        if let Some(id) = self.recorder_apply.take() {
+            id.remove();
+        }
+        let u = Rc::downgrade(self);
+        let id = glib::timeout_add_local_once(std::time::Duration::from_millis(if instant { 0 } else { 800 }), move || {
+            if let Some(u) = u.upgrade() {
+                u.recorder_apply.take();
+                u.apply_recorder();
+            }
+        });
+        *self.recorder_apply.borrow_mut() = Some(id);
+    }
+
+    /// Restart the recorder with the saved settings.
+    fn apply_recorder(self: &Rc<Self>) {
+        let r = self.state.borrow().store.recorder.clone();
         crate::recorder::apply(&r, true);
         self.refresh_replay_status();
         let u = Rc::downgrade(self);
@@ -1133,6 +1198,67 @@ impl Ui {
             if let Some(u) = u.upgrade() {
                 u.refresh_replay_status();
             }
+        });
+    }
+
+    /// A settings change still waiting to reach the recorder goes now (Clips is closing).
+    fn apply_recorder_now(self: &Rc<Self>) {
+        if let Some(id) = self.recorder_apply.take() {
+            id.remove();
+            let r = self.state.borrow().store.recorder.clone();
+            crate::recorder::apply(&r, true);
+        }
+    }
+
+    /// Look for a newer Clips and get it ready (see `update`). Settings' "Check Now" passes `report`,
+    /// which gets the outcome as a line; the check at start only speaks up when there is something new.
+    fn check_updates(self: &Rc<Self>, report: Option<Rc<dyn Fn(&str)>>) {
+        use crate::update::Prepared;
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let r = crate::update::check().and_then(|r| r.map(|r| crate::update::prepare(&r)).transpose());
+            let _ = tx.send_blocking(r);
+        });
+        let u = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let Ok(r) = rx.recv().await else { return };
+            let Some(u) = u.upgrade() else { return };
+            let (text, button) = match &r {
+                Ok(None) => (format!("Clips {} is the latest version", env!("CARGO_PKG_VERSION")), None),
+                Ok(Some(Prepared::Installed(v))) => (format!("Clips {v} is installed"), Some("Restart")),
+                Ok(Some(Prepared::Ready(v))) => (format!("Clips {v} is ready to install"), Some("Restart")),
+                Ok(Some(Prepared::Manual(v))) => (format!("Clips {v} is out"), Some("Download")),
+                Err(e) => (format!("Couldn't update: {e}"), None),
+            };
+            eprintln!("update: {text}");
+            if let Some(f) = &report {
+                f(&text);
+            }
+            let Some(button) = button else { return };
+            let toast = adw::Toast::builder().title(&text).button_label(button).timeout(10).build();
+            let u2 = Rc::downgrade(&u);
+            toast.connect_button_clicked(move |_| {
+                let Some(u) = u2.upgrade() else { return };
+                match &r {
+                    Ok(Some(Prepared::Manual(_))) => {
+                        gtk::UriLauncher::new(crate::update::RELEASES).launch(Some(&u.window), gio::Cancellable::NONE, |_| {});
+                        return;
+                    }
+                    #[cfg(windows)]
+                    Ok(Some(Prepared::Ready(_))) => match crate::update::pending().map(|p| crate::update::install_and_exit(&p, true)) {
+                        Some(Ok(())) => {}
+                        Some(Err(e)) => return u.toast(&format!("Couldn't update: {e}")),
+                        None => return,
+                    },
+                    _ => crate::update::relaunch(),
+                }
+                u.apply_recorder_now();
+                u.window.close();
+                if let Some(app) = u.window.application() {
+                    app.quit();
+                }
+            });
+            u.toasts.add_toast(toast);
         });
     }
 
@@ -1156,34 +1282,53 @@ impl Ui {
         });
         replay.add(&on);
 
-        let combo = |title: &str, labels: &[&str], selected: usize| {
-            adw::ComboRow::builder().title(title).model(&gtk::StringList::new(labels)).selected(selected as u32).build()
+        use crate::export::spin_row;
+        let len = spin_row("Clip Length (seconds)", r.seconds as f64, (5.0, 3600.0), 5.0, 0, &[(30.0, "30 s"), (60.0, "1 min"), (120.0, "2 min"), (300.0, "5 min")]);
+        let fps = spin_row("Frame Rate", r.fps as f64, (10.0, 240.0), 1.0, 0, &[(30.0, "30"), (60.0, "60"), (120.0, "120"), (144.0, "144")]);
+        const QUALITY: [(&str, &str); 5] = [("medium", "Medium"), ("high", "High"), ("very_high", "Very High"), ("ultra", "Ultra"), ("custom", "Custom")];
+        let quality = adw::ComboRow::builder()
+            .title("Quality")
+            .model(&gtk::StringList::new(&QUALITY.map(|q| q.1)))
+            .selected(QUALITY.iter().position(|q| q.0 == r.quality).unwrap_or(2) as u32)
+            .build();
+        let bitrate = spin_row("Video Bitrate (Mbit/s)", r.bitrate as f64 / 1000.0, (1.0, 150.0), 1.0, 0, &[(10.0, "10"), (25.0, "25"), (50.0, "50")]);
+        bitrate.set_subtitle("Higher is sharper in fast motion, and takes more memory");
+        // What the choice costs: the buffer is kept in memory.
+        let show = {
+            let (len, quality, bitrate) = (len.clone(), quality.clone(), bitrate.clone());
+            move |r: &crate::recorder::Recorder| {
+                len.set_subtitle(&format!("Keeps about {} in memory", crate::clip::format_size((crate::recorder::buffer_mb(r) * 1e6) as u64)));
+                quality.set_subtitle(&format!("{} Mbit/s", r.kbps() / 1000));
+                bitrate.set_visible(r.quality == "custom");
+            }
         };
-        const LENGTHS: [u32; 5] = [15, 30, 60, 120, 300];
-        let len = combo("Clip Length", &["15 seconds", "30 seconds", "1 minute", "2 minutes", "5 minutes"], LENGTHS.iter().position(|s| *s == r.seconds).unwrap_or(2));
-        let u = self.clone();
-        len.connect_selected_notify(move |row| {
-            let v = LENGTHS[row.selected() as usize % LENGTHS.len()];
+        show(&r);
+        let show = Rc::new(show);
+        let (u, sh) = (self.clone(), show.clone());
+        len.connect_value_notify(move |row| {
+            let v = row.value().round() as u32;
             u.update_recorder(|r| r.seconds = v);
+            sh(&u.state.borrow().store.recorder);
         });
-        replay.add(&len);
-        const FPS: [u32; 3] = [30, 60, 120];
-        let fps = combo("Frame Rate", &["30 fps", "60 fps", "120 fps"], FPS.iter().position(|f| *f == r.fps).unwrap_or(1));
         let u = self.clone();
-        fps.connect_selected_notify(move |row| {
-            let v = FPS[row.selected() as usize % FPS.len()];
+        fps.connect_value_notify(move |row| {
+            let v = row.value().round() as u32;
             u.update_recorder(|r| r.fps = v);
         });
-        replay.add(&fps);
-        const QUALITY: [&str; 4] = ["medium", "high", "very_high", "ultra"];
-        let quality = combo("Quality", &["Medium", "High", "Very High", "Ultra"], QUALITY.iter().position(|q| *q == r.quality).unwrap_or(2));
-        let u = self.clone();
+        let (u, sh) = (self.clone(), show.clone());
         quality.connect_selected_notify(move |row| {
-            let v = QUALITY[row.selected() as usize % QUALITY.len()].to_string();
+            let v = QUALITY[row.selected() as usize % QUALITY.len()].0.to_string();
             u.update_recorder(|r| r.quality = v);
+            sh(&u.state.borrow().store.recorder);
         });
-        replay.add(&quality);
-        for w in [len.upcast_ref::<gtk::Widget>(), fps.upcast_ref(), quality.upcast_ref()] {
+        let (u, sh) = (self.clone(), show.clone());
+        bitrate.connect_value_notify(move |row| {
+            let v = (row.value() * 1000.0).round() as u32;
+            u.update_recorder(|r| r.bitrate = v);
+            sh(&u.state.borrow().store.recorder);
+        });
+        for w in [len.upcast_ref::<gtk::Widget>(), fps.upcast_ref(), quality.upcast_ref(), bitrate.upcast_ref()] {
+            replay.add(w);
             on.bind_property("active", w, "sensitive").sync_create().build();
         }
         page.add(&replay);
@@ -1381,7 +1526,7 @@ impl Ui {
         }
     }
 
-    /// Test hooks for headless screenshots: CLIPS_SECTION=<game>, CLIPS_OPEN=<index>, CLIPS_RESCAN=1, CLIPS_EDIT=1, CLIPS_EXPORT=1, CLIPS_SETTINGS=1,
+    /// Test hooks for headless screenshots: CLIPS_SECTION=<game>, CLIPS_OPEN=<index>, CLIPS_RESCAN=1, CLIPS_EDIT=1, CLIPS_EXPORT=1, CLIPS_SETTINGS=1 (or library),
     /// CLIPS_SHOT=<png path> (taken after CLIPS_DELAY seconds, default 6; the app then quits).
     fn debug_hooks(self: &Rc<Self>) {
         let Ok(shot) = std::env::var("CLIPS_SHOT") else { return };
@@ -1422,8 +1567,8 @@ impl Ui {
             if std::env::var_os("CLIPS_EXPORT").is_some() && std::env::var_os("CLIPS_EDIT_FILE").is_none() {
                 u.edit(true);
             }
-            if std::env::var_os("CLIPS_SETTINGS").is_some() {
-                u.show_settings(true);
+            if let Some(page) = std::env::var_os("CLIPS_SETTINGS") {
+                u.show_settings(page != "library");
             }
             let u2 = u.clone();
             glib::timeout_add_seconds_local_once(std::env::var("CLIPS_SHOT_AFTER").ok().and_then(|v| v.parse().ok()).unwrap_or(3), move || {
