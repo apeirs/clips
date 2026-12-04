@@ -253,14 +253,25 @@ static DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
 static MONTH_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-?(\d{2})-?(20\d{2})").unwrap()
 });
+/// "28 Oct 2026 22.15" / "3 Dec 2026, 19:17": how Clips names exports and shows dates.
+static DAY_MONTH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(\d{1,2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (20\d{2})(?:,? (\d{1,2})[.:](\d{2})(?:[.:](\d{2}))?)?").unwrap()
+});
 static COMPACT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(20\d{2})(\d{2})(\d{2})(?:[-_T]?(\d{2})(\d{2})(\d{2}))?").unwrap());
 
 /// Recording time (local) from the file name, as a unix timestamp.
 pub fn date_from_name(stem: &str) -> Option<i64> {
     use chrono::{Local, NaiveDate, TimeZone};
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    if let Some(c) = DAY_MONTH_RE.captures(stem) {
+        let m = MONTHS.iter().position(|m| *m == &c[2])? as u32 + 1;
+        let n = |i: usize, d: u32| c.get(i).map_or(Some(d), |x| x.as_str().parse::<u32>().ok());
+        let (h, mi, sec) = if c.get(4).is_some() { (n(4, 0)?, n(5, 0)?, n(6, 0)?) } else { (12, 0, 0) };
+        let dt = NaiveDate::from_ymd_opt(c[3].parse().ok()?, m, c[1].parse().ok()?)?.and_hms_opt(h, mi, sec)?;
+        return Local.from_local_datetime(&dt).earliest().map(|d| d.timestamp());
+    }
     if let Some(c) = MONTH_RE.captures(stem) {
-        const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
         let m = MONTHS.iter().position(|m| *m == &c[1])? as u32 + 1;
         let dt = NaiveDate::from_ymd_opt(c[3].parse().ok()?, m, c[2].parse().ok()?)?.and_hms_opt(12, 0, 0)?;
         return Local.from_local_datetime(&dt).earliest().map(|d| d.timestamp());
@@ -301,6 +312,7 @@ pub fn detect_game(path: &Path, roots: &[PathBuf]) -> Option<String> {
 /// a friendly date instead of "Fortnite__2024-12-03__15-49-19".
 pub fn name_is_generic(stem: &str, game: Option<&str>) -> bool {
     let mut s = DATE_RE.replace_all(stem, "").into_owned();
+    s = DAY_MONTH_RE.replace_all(&s, "").into_owned();
     s = COMPACT_RE.replace_all(&s, "").into_owned();
     let mut s = s.to_lowercase();
     for w in ["desktopcapture", "minecraft-launcher", "robloxapp", "roblox", "replay", "desktop", "clip", "recording"] {
@@ -328,6 +340,9 @@ mod tests {
         assert_eq!(date_from_name("2025-01-11 16-31-55"), Some(at(2025, 1, 11, 16, 31, 55)));
         assert_eq!(date_from_name("0329"), None);
         assert_eq!(date_from_name("Moments-clip-from-Aug-12-2023"), Some(at(2023, 8, 12, 12, 0, 0)));
+        assert_eq!(date_from_name("28 Oct 2026 22.15"), Some(at(2026, 10, 28, 22, 15, 0)));
+        assert_eq!(date_from_name("osu! 3 Dec 2026 19.17 (edit)"), Some(at(2026, 12, 3, 19, 17, 0)));
+        assert_eq!(date_from_name("3 Dec 2026, 19:17"), Some(at(2026, 12, 3, 19, 17, 0)));
         assert_eq!(date_from_name("MomentsclipfromMar292025"), Some(at(2025, 3, 29, 12, 0, 0)));
         assert_eq!(date_from_name("Clip_2026-12-03_18-01-02"), Some(at(2026, 12, 3, 18, 1, 2)));
     }

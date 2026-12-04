@@ -1368,7 +1368,7 @@ impl Ui {
         let u = self.clone();
         glib::timeout_add_seconds_local_once(delay, move || {
             if let Ok(g) = std::env::var("CLIPS_SECTION") {
-                let idx = u.state.borrow().rows.iter().position(|r| matches!(r, Some(Section::Game(n)) if *n == g) || (g == "Favorites" && *r == Some(Section::Favorites)));
+                let idx = u.state.borrow().rows.iter().position(|r| matches!(r, Some(Section::Game(n)) if *n == g) || (g == "Favorites" && *r == Some(Section::Favorites)) || (g == "Recent" && *r == Some(Section::Recent)));
                 if let Some(i) = idx {
                     u.sidebar.select_row(u.sidebar.row_at_index(i as i32).as_ref());
                 }
