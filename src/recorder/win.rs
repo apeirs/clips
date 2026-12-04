@@ -205,6 +205,29 @@ pub(super) fn app_root_pid(app: &str) -> Option<u32> {
     roots.first().copied()
 }
 
+/// The processes a desktop track mixes when several apps are apart: each one with sound open that isn't
+/// part of one of those apps (or of a process already in the list, whose capture includes its children).
+pub(super) fn desktop_pids(except: &[String]) -> Vec<u32> {
+    let procs = processes();
+    let up = |pid: u32| {
+        let mut line = vec![pid];
+        while let Some(p) = procs.iter().find(|p| p.pid == *line.last().unwrap()).map(|p| p.parent) {
+            if p == 0 || line.contains(&p) || line.len() > 64 {
+                break;
+            }
+            line.push(p);
+        }
+        line
+    };
+    let apart = |pid: u32| procs.iter().any(|p| p.pid == pid && except.iter().any(|a| stem(&p.exe).eq_ignore_ascii_case(a)));
+    let mut pids: Vec<u32> = sessions().into_iter().map(|(pid, _)| pid).filter(|pid| !up(*pid).into_iter().any(apart)).collect();
+    pids.sort_unstable();
+    pids.dedup();
+    let all = pids.clone();
+    pids.retain(|pid| !up(*pid).into_iter().skip(1).any(|a| all.contains(&a)));
+    pids
+}
+
 fn process_path(pid: u32) -> Option<String> {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
@@ -383,7 +406,7 @@ fn post(msg: u32) {
 }
 
 fn sources(r: &Recorder) -> Vec<Source> {
-    let mut v = vec![Source::Desktop { except: r.apart.first().cloned() }];
+    let mut v = vec![Source::Desktop { except: r.apart.clone() }];
     v.extend(r.apart.iter().map(|a| Source::App(a.clone())));
     if r.mic {
         v.push(Source::Mic);

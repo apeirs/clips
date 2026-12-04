@@ -18,8 +18,8 @@ const RAW_CAPS: &str = "audio/x-raw,format=S16LE,rate=48000,channels=2,layout=in
 /// What one audio track records.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Source {
-    /// Everything that plays, except the first separated app's process tree.
-    Desktop { except: Option<String> },
+    /// Everything that plays, except the separated apps.
+    Desktop { except: Vec<String> },
     /// One program (and its child processes), by exe name without ".exe".
     App(String),
     Mic,
@@ -42,8 +42,8 @@ struct Track {
     source: Source,
     ring: Mutex<VecDeque<(u64, gst::Buffer)>>,
     pipeline: Mutex<Option<gst::Pipeline>>,
-    /// The process captured (App) or left out (Desktop) by the running pipeline.
-    pid: Mutex<Option<u32>>,
+    /// The processes captured (App, Desktop with several apps apart) or left out (Desktop) by the running pipeline.
+    pids: Mutex<Vec<u32>>,
     rec: Mutex<Option<Feeder>>,
 }
 
@@ -359,26 +359,47 @@ fn start_video(s: &Arc<Shared>) -> Result<(), String> {
     Err(last_err)
 }
 
-fn audio_pipeline(s: &Arc<Shared>, i: usize, pid: Option<u32>) -> Option<gst::Pipeline> {
+/// Desktop with several apps apart: Windows can leave only one process tree out of a loopback capture, so
+/// it is the mix of every other program with sound open instead.
+fn mixes(source: &Source) -> bool {
+    matches!(source, Source::Desktop { except } if except.len() > 1)
+}
+
+fn loopback(mode: &str, pid: u32) -> Option<gst::Element> {
+    element("wasapi2src", &[("low-latency", "true".into()), ("loopback", "true".into()), ("loopback-mode", mode.into()), ("loopback-target-pid", pid.to_string())])
+}
+
+fn audio_pipeline(s: &Arc<Shared>, i: usize, pids: &[u32]) -> Option<gst::Pipeline> {
     let t = &s.tracks[i];
-    let mut props: Vec<(&str, String)> = vec![("low-latency", "true".into())];
-    match (&t.source, pid) {
-        (Source::Mic, _) => {}
-        (Source::Desktop { .. }, None) => props.push(("loopback", "true".into())),
-        (Source::Desktop { .. }, Some(pid)) => {
-            props.extend([("loopback", "true".into()), ("loopback-mode", "exclude-process-tree".into()), ("loopback-target-pid", pid.to_string())]);
-        }
-        (Source::App(_), Some(pid)) => {
-            props.extend([("loopback", "true".into()), ("loopback-mode", "include-process-tree".into()), ("loopback-target-pid", pid.to_string())]);
-        }
-        (Source::App(_), None) => return None,
-    }
     let p = gst::Pipeline::new();
-    let src = element("wasapi2src", &props)?;
+    let src = match (&t.source, pids) {
+        (Source::Mic, _) => element("wasapi2src", &[("low-latency", "true".into())])?,
+        (Source::App(_), []) => return None,
+        (Source::App(_), [pid, ..]) => loopback("include-process-tree", *pid)?,
+        (d, pids) if mixes(d) => {
+            if pids.is_empty() {
+                return None;
+            }
+            let mix = element("audiomixer", &[])?;
+            p.add(&mix).ok()?;
+            for pid in pids {
+                let chain = [loopback("include-process-tree", *pid)?, element("audioconvert", &[])?, element("audioresample", &[])?];
+                p.add_many(&chain).ok()?;
+                gst::Element::link_many(&chain).ok()?;
+                chain[2].link(&mix).ok()?;
+            }
+            mix
+        }
+        (_, []) => element("wasapi2src", &[("low-latency", "true".into()), ("loopback", "true".into())])?,
+        (_, [pid, ..]) => loopback("exclude-process-tree", *pid)?,
+    };
     let conv = element("audioconvert", &[])?;
     let res = element("audioresample", &[])?;
     let sink = gst_app::AppSink::builder().caps(&RAW_CAPS.parse::<gst::Caps>().ok()?).sync(false).build();
-    p.add_many([&src, &conv, &res, sink.upcast_ref()]).ok()?;
+    if src.parent().is_none() {
+        p.add(&src).ok()?;
+    }
+    p.add_many([&conv, &res, sink.upcast_ref()]).ok()?;
     gst::Element::link_many([&src, &conv, &res, sink.upcast_ref()]).ok()?;
     let sh = Arc::downgrade(s);
     sink.set_callbacks(
@@ -409,23 +430,27 @@ fn audio_pipeline(s: &Arc<Shared>, i: usize, pid: Option<u32>) -> Option<gst::Pi
 /// (Re)start a track's capture if the process it follows changed or it failed.
 fn check_track(s: &Arc<Shared>, i: usize) {
     let t = &s.tracks[i];
-    let want = match &t.source {
-        Source::Desktop { except: Some(app) } | Source::App(app) => super::app_root_pid(app),
-        _ => None,
+    let want: Vec<u32> = match &t.source {
+        Source::Desktop { except } if except.len() > 1 => super::desktop_pids(except),
+        Source::Desktop { except } => except.first().and_then(|a| super::app_root_pid(a)).into_iter().collect(),
+        Source::App(app) => super::app_root_pid(app).into_iter().collect(),
+        Source::Mic => vec![],
     };
     let mut pipe = t.pipeline.lock().unwrap();
     let err = pipe.as_ref().and_then(failed);
     if let Some(e) = &err {
         eprintln!("capture: track {i} ({:?}): {e}", t.source);
     }
-    let mut pid = t.pid.lock().unwrap();
-    let missing = pipe.is_none() && !matches!(t.source, Source::App(_) if want.is_none());
-    if err.is_none() && *pid == want && !missing {
+    let mut pids = t.pids.lock().unwrap();
+    // A program that isn't running, or a mix with nothing to mix, has no pipeline.
+    let idle = want.is_empty() && (matches!(t.source, Source::App(_)) || mixes(&t.source));
+    let missing = pipe.is_none() && !idle;
+    if err.is_none() && *pids == want && !missing {
         return;
     }
     stop_pipeline(pipe.take());
-    *pid = want;
-    if let Some(p) = audio_pipeline(s, i, want) {
+    *pids = want;
+    if let Some(p) = audio_pipeline(s, i, &pids) {
         if start(&p, s) {
             *pipe = Some(p);
         } else {
@@ -552,7 +577,7 @@ impl Engine {
             encoder: Mutex::new(None),
             video: Mutex::new(VideoRing::default()),
             video_pipe: Mutex::new(None),
-            tracks: sources.into_iter().map(|source| Track { source, ring: Mutex::default(), pipeline: Mutex::new(None), pid: Mutex::new(None), rec: Mutex::new(None) }).collect(),
+            tracks: sources.into_iter().map(|source| Track { source, ring: Mutex::default(), pipeline: Mutex::new(None), pids: Mutex::new(vec![]), rec: Mutex::new(None) }).collect(),
             recording: Mutex::new(None),
             stop: AtomicBool::new(false),
             video_error: Mutex::new(None),

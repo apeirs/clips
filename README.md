@@ -41,9 +41,10 @@ and brings everything it needs (GTK, GStreamer, ffmpeg). Windows 10 2004 or newe
 - **Instant replay** runs as a small background process (`clips.exe --recorder`) with an icon in the
   notification area (right-click: save, record, open Clips, stop) and starts when you sign in while it's on. It
   records your main screen with Desktop Duplication and the GPU's H.264 encoder (NVIDIA, Intel, AMD, Qualcomm
-  through Media Foundation; x264 when there is none). Sound comes from WASAPI: the desktop track is everything
-  except the apps you put on their own track, each of those is captured by process tree (Windows 10 2004+), and
-  the microphone on its own. The shortcuts are global hotkeys; one another app already owns is reported.
+  through Media Foundation; x264 when there is none). Sound comes from WASAPI: each app you put on its own track is
+  captured by process tree (Windows 10 2004+), the desktop track is everything else, and the microphone is on its
+  own. (With several apps apart, the desktop track is a mix of every other program with sound open, since Windows
+  can leave only one program out of a loopback capture; Windows' own system sounds aren't in it then.) The shortcuts are global hotkeys; one another app already owns is reported.
 - Pick apps for their own track by program name (Discord, Spotify, a game) from what has sound open.
 - Track names are stored in an NTFS stream on the clip (`clip.mp4:clips.tracks`).
 - Data: `%LOCALAPPDATA%\clips\` (library.json, thumbnails and filmstrips in `cache\`).

@@ -11,7 +11,7 @@ rm -rf "$out"; mkdir -p "$out/bin" "$out/lib/gstreamer-1.0" "$out/libexec/gstrea
 
 # GStreamer plugins Clips uses: capture (d3d11, wasapi2), encoders (nvcodec, qsv, amf, mediafoundation,
 # x264, openh264), MP4/AAC, decoding and playback.
-plugins="coreelements app playback typefindfunctions isomp4 audioconvert audioresample audiorate volume
+plugins="coreelements app playback typefindfunctions isomp4 audioconvert audioresample audiorate audiomixer volume
   autodetect videoconvertscale videorate videotestsrc audiotestsrc d3d11 d3d12 dxgi wasapi2 mediafoundation
   nvcodec qsv amfcodec libav videoparsersbad audioparsers x264 openh264 opus aom dav1d vpx matroska
   wavparse wavenc level"

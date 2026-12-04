@@ -71,7 +71,7 @@ function Level($f, $track, $freq) {
 
 # Settings: replay on, 15 s, Windows PowerShell on its own track (it plays one of the test tones).
 $dir = $clips.Replace('\', '\\')
-Set-Content "$env:XDG_DATA_HOME\clips\library.json" "{`"version`":2,`"clips`":{},`"folders`":[`"$dir`"],`"recorder`":{`"enabled`":true,`"seconds`":15,`"fps`":60,`"quality`":`"high`",`"mic`":false,`"apart`":[`"powershell`"],`"save_key`":`"<Alt>F9`",`"record_key`":`"<Alt>F11`",`"dir`":`"$dir`"}}"
+Set-Content "$env:XDG_DATA_HOME\clips\library.json" "{`"version`":2,`"clips`":{},`"folders`":[`"$dir`"],`"recorder`":{`"enabled`":true,`"seconds`":15,`"fps`":60,`"quality`":`"high`",`"mic`":false,`"apart`":[`"powershell`",`"tonebox2`"],`"save_key`":`"<Alt>F9`",`"record_key`":`"<Alt>F11`",`"dir`":`"$dir`"}}"
 
 # Something that moves on screen: the app playing a test video.
 & "$Bundle\bin\ffmpeg.exe" -v error -y -f lavfi -i "testsrc2=size=1280x720:rate=30:duration=90" -f lavfi -i "sine=frequency=300:duration=90" -c:v libx264 -preset ultrafast -c:a aac -shortest "$clips\moving.mp4"
@@ -119,9 +119,11 @@ Check ($dropped -like "*moving.mp4") "dragging Drag to Share drops the clip file
 if (-not $drop.HasExited) { $drop.Kill() }
 
 if ($Audio) {
-  # 440 Hz from a renamed copy of PowerShell (desktop sound), 880 Hz from Windows PowerShell (its own track).
+  # 440 Hz from a renamed copy of PowerShell (desktop sound); 880 Hz from Windows PowerShell and 660 Hz from
+  # another copy, each on its own track (two apps apart: the desktop track is then a mix of the other programs).
   Copy-Item "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" "$Out\tonebox.exe"
-  $a = Tone 440 4 "$Out\tonebox.exe"; $b = Tone 880 4 "powershell.exe"
+  Copy-Item "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" "$Out\tonebox2.exe"
+  $a = Tone 440 4 "$Out\tonebox.exe"; $b = Tone 880 4 "powershell.exe"; $c = Tone 660 4 "$Out\tonebox2.exe"
   Start-Sleep 5
 }
 Screen "desktop-with-tray"
@@ -158,8 +160,8 @@ foreach ($f in $saved + $recs) {
   $names = (Get-Content "$($p):clips.tracks" -ErrorAction SilentlyContinue) -join " | "
   Write-Host "$($f.Name): $([math]::Round($dur,2)) s, $frames frames ($([math]::Round($frames / [math]::Max($dur, 0.1)))/s), streams: $($streams -join ', '), tracks: $names"
   Check ($streams[0] -eq "h264,video") "$($f.Name) has H.264 video"
-  Check (@($streams | Where-Object { $_ -eq "aac,audio" }).Count -eq 2) "$($f.Name) has 2 AAC tracks (desktop + PowerShell)"
-  Check ($names -eq "Desktop | powershell" -or $names -like "* | powershell") "$($f.Name) track names stored ($names)"
+  Check (@($streams | Where-Object { $_ -eq "aac,audio" }).Count -eq 3) "$($f.Name) has 3 AAC tracks (desktop, PowerShell, tonebox2)"
+  Check ($names -like "* | powershell | tonebox2") "$($f.Name) track names stored ($names)"
   Check ($frames / [math]::Max($dur, 0.1) -ge 20) "$($f.Name) frame rate"
   & "$Bundle\bin\ffmpeg.exe" -v error -y -ss ([math]::Max($dur - 2, 0)) -i $p -frames:v 1 -vf scale=640:-2 "$Out\frame-$($f.BaseName).png"
 }
@@ -168,12 +170,16 @@ if ($saved.Count) {
   $d = [double](Probe $first "format=duration")
   Check ($d -ge 13 -and $d -le 18) "hotkey clip is about 15 s ($([math]::Round($d, 2)))"
   if ($Audio) {
-    $desk440 = Level $first 0 440; $desk880 = Level $first 0 880; $app880 = Level $first 1 880; $app440 = Level $first 1 440
-    Write-Host "desktop track: 440 Hz $desk440 dB, 880 Hz $desk880 dB; PowerShell track: 880 Hz $app880 dB, 440 Hz $app440 dB"
+    $desk440 = Level $first 0 440; $desk880 = Level $first 0 880; $desk660 = Level $first 0 660
+    $app880 = Level $first 1 880; $app440 = Level $first 1 440; $two660 = Level $first 2 660; $two440 = Level $first 2 440; $two880 = Level $first 2 880
+    Write-Host "desktop track: 440 Hz $desk440 dB, 880 Hz $desk880 dB, 660 Hz $desk660 dB; PowerShell track: 880 Hz $app880 dB, 440 Hz $app440 dB; tonebox2 track: 660 Hz $two660 dB, 440 Hz $two440 dB, 880 Hz $two880 dB"
     Check ($desk440 -gt -30) "desktop track has the desktop tone"
     Check ($app880 -gt -30) "PowerShell track has its tone"
+    Check ($two660 -gt -30) "tonebox2 track has its tone"
     Check ($desk880 -lt $desk440 - 20) "PowerShell's tone is left out of the desktop track"
+    Check ($desk660 -lt $desk440 - 20) "tonebox2's tone is left out of the desktop track"
     Check ($app440 -lt $app880 - 20) "the desktop tone is not on PowerShell's track"
+    Check ($two440 -lt $two660 - 20 -and $two880 -lt $two660 - 20) "only tonebox2's tone is on its track"
   }
 }
 
