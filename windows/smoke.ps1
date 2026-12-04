@@ -126,7 +126,8 @@ $h = (Get-Process -Id $gui.Id).MainWindowHandle
 $r = New-Object Mouse+RECT; [void][Mouse]::GetWindowRect($h, [ref]$r); [void][Mouse]::SetForegroundWindow($h)
 # Runner pop-ups (WSL's update prompt) can open over Clips mid-test: pin Clips, then the drop window, on top.
 if ($Runner) {
-  Get-Process StartMenuExperienceHost, wsl, WindowsTerminal, WWAHost, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force
+  # Not Windows Terminal: it hosts the runner and the drop window's console. Its WSL tab closes with wsl.
+  Get-Process StartMenuExperienceHost, wsl, WWAHost, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force
   Start-Sleep 2
 }
 [Mouse]::OnTop($h, $true); [Mouse]::OnTop((Get-Process -Id $drop.Id).MainWindowHandle, $true)
