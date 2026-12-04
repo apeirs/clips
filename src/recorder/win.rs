@@ -612,10 +612,12 @@ fn save_now() -> Result<PathBuf, String> {
         }
     };
     match res {
-        Ok(()) => {
+        Ok(secs) => {
             let (path, game) = file_clip(&r, &tmp, "Clip", game);
             refresh_app();
-            notify("Clip saved", &format!("{} · last {}", game.unwrap_or_else(|| "Desktop".into()), clip_length(&r)));
+            // Shorter than set when replay only just started.
+            let length = if secs < r.seconds as f64 - 1.0 { format!("{} s", secs.round()) } else { clip_length(&r) };
+            notify("Clip saved", &format!("{} · last {length}", game.unwrap_or_else(|| "Desktop".into())));
             Ok(path)
         }
         Err(e) => {

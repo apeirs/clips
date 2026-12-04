@@ -79,11 +79,22 @@ Check (Test-Path "$clips\moving.mp4") "test video made with the bundled ffmpeg"
 
 Screen "desktop-at-start"
 $rec = Start-Process $exe -ArgumentList "--recorder" -PassThru -RedirectStandardError "$Out\recorder.log"
-Start-Sleep 3
+# Wait for things to happen rather than for fixed times: a small runner can take many seconds per step.
+function WaitFor($what, $secs, $test) {
+  $t = Get-Date
+  while (-not (& $test)) {
+    if (((Get-Date) - $t).TotalSeconds -gt $secs) { Check $false "$what within $secs s"; return }
+    Start-Sleep -Milliseconds 250
+  }
+  Write-Host "     $what after $([math]::Round(((Get-Date) - $t).TotalSeconds, 1)) s"
+}
+WaitFor "screen capture starts" 90 { Select-String -Quiet "capture: video with" "$Out\recorder.log" -ErrorAction SilentlyContinue }
+$captureStart = Get-Date
 $env:CLIPS_SHOT = "$Out\app-playing.png"; $env:CLIPS_DELAY = "4"; $env:CLIPS_OPEN = "0"; $env:CLIPS_SHOT_AFTER = "40"
 $gui = Start-Process $exe -PassThru -RedirectStandardError "$Out\app.log"
 Remove-Item Env:CLIPS_SHOT, Env:CLIPS_DELAY, Env:CLIPS_OPEN, Env:CLIPS_SHOT_AFTER
-Start-Sleep 12
+WaitFor "the Clips window opens" 90 { (Get-Process -Id $gui.Id -ErrorAction SilentlyContinue).MainWindowHandle -ne 0 }
+Start-Sleep 6
 Check (-not $rec.HasExited) "recorder keeps running"
 $second = Run $exe "--recorder" 30
 Check ($second.ExitCode -eq 0) "a second recorder exits (one instance)"
@@ -96,6 +107,9 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 `$f.Add_DragEnter({ if (`$_.Data.GetDataPresent('FileDrop')) { `$_.Effect = 'Copy' } })
 `$f.Add_DragDrop({ Add-Content '$Out\dropped.txt' (`$_.Data.GetData('FileDrop') -join "``n") })
 `$t = New-Object Windows.Forms.Timer; `$t.Interval = 60000; `$t.Add_Tick({ `$f.Close() }); `$t.Start()
+# Started with a hidden console, Windows applies that to the first window shown too: show it again.
+Add-Type -Namespace W -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);'
+`$s = New-Object Windows.Forms.Timer; `$s.Interval = 300; `$s.Add_Tick({ `$s.Stop(); [void][W.U]::ShowWindow(`$f.Handle, 1); `$f.TopMost = `$true }); `$s.Start()
 [Windows.Forms.Application]::Run(`$f)
 "@
 Set-Content "$Out\droptarget.ps1" $dropScript
@@ -128,6 +142,8 @@ if ($Audio) {
   Start-Sleep 5
 }
 Screen "desktop-with-tray"
+# The clip should be the full 15 s: give the replay buffer that long (plus margin) since capture started.
+while (((Get-Date) - $captureStart).TotalSeconds -lt 19) { Start-Sleep -Milliseconds 250 }
 [Keys]::Chord(0x12, 0x78)   # Alt+F9: save a clip
 Start-Sleep 6
 $cli = Run $exe "--save" 60 "$Out\cli-save.txt"

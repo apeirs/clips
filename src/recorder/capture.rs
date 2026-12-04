@@ -600,7 +600,8 @@ impl Engine {
     }
 
     /// Write the last `seconds` to `out` (MP4, H.264 + AAC per track).
-    pub fn save(&self, out: &Path, seconds: u32) -> Result<(), String> {
+    /// Save the last `seconds` (or what there is); returns the clip's length in seconds.
+    pub fn save(&self, out: &Path, seconds: u32) -> Result<f64, String> {
         let s = &self.shared;
         let (caps, frames) = {
             let v = s.video.lock().unwrap();
@@ -635,7 +636,7 @@ impl Engine {
         if r.is_err() {
             let _ = std::fs::remove_file(out);
         }
-        r
+        r.map(|_| (end - t0) as f64 / 1e9)
     }
 
     pub fn is_recording(&self) -> bool {
