@@ -100,7 +100,7 @@ jobs:
         shell: pwsh
         run: |
           $audio = '${{ steps.sound.outcome }}' -eq 'success'
-          ./windows/smoke.ps1 -Bundle dist\Clips-${{ matrix.arch }} -Out smoke -Installer dist\Clips-0.1.0-windows-${{ matrix.arch }}-setup.exe -Audio:$audio
+          ./windows/smoke.ps1 -Bundle dist\Clips-${{ matrix.arch }} -Out smoke -Installer dist\Clips-0.1.0-windows-${{ matrix.arch }}-setup.exe -Audio:$audio -Runner
 
       - uses: actions/upload-artifact@v4
         if: always()

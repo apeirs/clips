@@ -1,8 +1,9 @@
 # End-to-end test of a Clips bundle on a real Windows desktop (CI runner or a PC):
-#   pwsh windows/smoke.ps1 -Bundle dist\Clips-x64 -Out smoke [-Audio] [-Installer dist\Clips-...-setup.exe]
+#   pwsh windows/smoke.ps1 -Bundle dist\Clips-x64 -Out smoke [-Audio] [-Installer dist\Clips-...-setup.exe] [-Runner]
+# -Runner (CI only): close what a fresh runner image pops up over the desktop (Start menu, WSL prompt, OOBE).
 # Records the real screen with Instant Replay, saves clips with the hotkey and the command line, records,
 # checks every file (tracks, lengths, frame rate, per-app sound split with -Audio) and takes screenshots.
-param([Parameter(Mandatory)] [string]$Bundle, [Parameter(Mandatory)] [string]$Out, [switch]$Audio, [string]$Installer)
+param([Parameter(Mandatory)] [string]$Bundle, [Parameter(Mandatory)] [string]$Out, [switch]$Audio, [string]$Installer, [switch]$Runner)
 $ErrorActionPreference = "Continue"
 $Bundle = (Resolve-Path $Bundle).Path
 New-Item -ItemType Directory -Force $Out | Out-Null
@@ -124,6 +125,10 @@ Write-Host "drop target: exited=$($drop.HasExited) window=$((Get-Process -Id $dr
 $h = (Get-Process -Id $gui.Id).MainWindowHandle
 $r = New-Object Mouse+RECT; [void][Mouse]::GetWindowRect($h, [ref]$r); [void][Mouse]::SetForegroundWindow($h)
 # Runner pop-ups (WSL's update prompt) can open over Clips mid-test: pin Clips, then the drop window, on top.
+if ($Runner) {
+  Get-Process StartMenuExperienceHost, wsl, WindowsTerminal, WWAHost, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force
+  Start-Sleep 2
+}
 [Mouse]::OnTop($h, $true); [Mouse]::OnTop((Get-Process -Id $drop.Id).MainWindowHandle, $true)
 $sa = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
 Start-Sleep 1
