@@ -47,6 +47,7 @@ jobs:
             ${{ matrix.pkg }}-gst-plugins-ugly ${{ matrix.pkg }}-gst-libav ${{ matrix.pkg }}-ffmpeg
             ${{ matrix.pkg }}-adwaita-icon-theme ${{ matrix.pkg }}-librsvg ${{ matrix.pkg }}-pkgconf
             ${{ matrix.pkg }}-clang ${{ matrix.pkg }}-lld ${{ matrix.pkg }}-ntldd
+            pacman-contrib
 
       - uses: dtolnay/rust-toolchain@stable
         with:

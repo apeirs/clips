@@ -120,7 +120,7 @@ fn copy_file_native(path: &Path) -> bool {
 /// Windows: drag `path` into another app with the shell's drag and drop, as Explorer does. Called when
 /// GTK detects the drag; it starts once GTK's event is handled, if a mouse button is still down.
 #[cfg(windows)]
-pub fn drag_file(path: PathBuf) {
+pub fn drag_file(path: PathBuf, done: impl FnOnce() + 'static) {
     use std::cell::Cell;
     thread_local!(static DRAGGING: Cell<bool> = const { Cell::new(false) });
     if DRAGGING.with(|d| d.replace(true)) {
@@ -137,6 +137,7 @@ pub fn drag_file(path: PathBuf) {
             let r = shell_data_object(&path).and_then(|obj| unsafe { windows::Win32::UI::Shell::SHDoDragDrop(None, &obj, None::<&IDropSource>, DROPEFFECT_COPY) });
             eprintln!("drag: {} -> {r:?}", path.display());
         }
+        done();
         DRAGGING.with(|d| d.set(false));
     });
 }

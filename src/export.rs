@@ -527,9 +527,11 @@ pub fn add_file_drag_with_icon(widget: &impl IsA<gtk::Widget>, path: impl Fn() -
     drag.set_actions(gdk::DragAction::COPY);
     // GTK can't give a file to other apps on Windows; the shell drags it there (with its own picture).
     #[cfg(windows)]
-    drag.connect_prepare(move |_, _, _| {
+    drag.connect_prepare(move |d, _, _| {
         let _ = &picture;
-        crate::platform::drag_file(path()?);
+        let d = d.downgrade();
+        // Afterwards GTK's own gesture starts over, so the next click is a click.
+        crate::platform::drag_file(path()?, move || d.upgrade().iter().for_each(|d| d.reset()));
         None
     });
     #[cfg(not(windows))]
