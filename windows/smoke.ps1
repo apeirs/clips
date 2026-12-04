@@ -38,12 +38,14 @@ public static class Mouse {
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint f);
-  public static void OnTop(IntPtr h, bool on) { SetWindowPos(h, new IntPtr(on ? -1 : -2), 0, 0, 0, 0, 3); }
+  public static void OnTop(IntPtr h, bool on) { SetWindowPos(h, new IntPtr(on ? -1 : -2), 0, 0, 0, 0, 0x13); }
   public struct RECT { public int L, T, R, B; }
-  public static void Drag(int x0, int y0, int x1, int y1) {
+  public static void Drag(int x0, int y0, int x1, int y1, IntPtr target) {
     // At a hand's pace: a runner without a GPU can take a second to handle the press.
     SetCursorPos(x0, y0); System.Threading.Thread.Sleep(300); mouse_event(2, 0, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(1000);
-    for (int i = 1; i <= 30; i++) { SetCursorPos(x0 + (x1 - x0) * i / 30, y0 + (y1 - y0) * i / 30); mouse_event(1, 0, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(80); }
+    // The press activates Clips, which lifts it over the drop window: put that back on top.
+    OnTop(target, true);
+    for (int i = 1; i <= 30; i++) { SetCursorPos(x0 + (x1 - x0) * i / 30, y0 + (y1 - y0) * i / 30); mouse_event(1, 0, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(80); if (i % 10 == 0) OnTop(target, true); }
     System.Threading.Thread.Sleep(1500); mouse_event(4, 0, 0, 0, UIntPtr.Zero); } }
 public static class Keys { [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
   public static void Chord(byte mod, byte key) { keybd_event(mod, 0, 0, UIntPtr.Zero); keybd_event(key, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(60);
@@ -130,18 +132,19 @@ if ($Runner) {
   Get-Process StartMenuExperienceHost, wsl, WWAHost, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force
   Start-Sleep 2
 }
-[Mouse]::OnTop($h, $true); [Mouse]::OnTop((Get-Process -Id $drop.Id).MainWindowHandle, $true)
+$dropWin = (Get-Process -Id $drop.Id).MainWindowHandle
+[Mouse]::OnTop($h, $true); [Mouse]::OnTop($dropWin, $true)
 $sa = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
 Start-Sleep 1
 Write-Host "window $($r.L),$($r.T)-$($r.R),$($r.B); screen $($sa.Right)x$($sa.Bottom)"
-[Mouse]::Drag([int](($r.L + $r.R) / 2 + 60), [int]($r.T + ($r.B - $r.T) * 0.4), 150, 360)
+[Mouse]::Drag([int](($r.L + $r.R) / 2 + 60), [int]($r.T + ($r.B - $r.T) * 0.4), 150, 360, $dropWin)
 Start-Sleep 2
 Screen "after-drag"
 $dropped = Get-Content "$Out\dropped.txt" -ErrorAction SilentlyContinue
 Check ($dropped -like "*moving.mp4") "dragging the video drops the clip file into another app ($dropped)"
 Remove-Item "$Out\dropped.txt" -ErrorAction SilentlyContinue
 # The Drag to Share button, bottom right of the player (the window rectangle includes a 25 px shadow).
-[Mouse]::Drag($r.R - 297, $r.B - 70, 150, 360)
+[Mouse]::Drag($r.R - 297, $r.B - 70, 150, 360, $dropWin)
 Start-Sleep 2
 $dropped = Get-Content "$Out\dropped.txt" -ErrorAction SilentlyContinue
 Check ($dropped -like "*moving.mp4") "dragging Drag to Share drops the clip file into another app ($dropped)"
