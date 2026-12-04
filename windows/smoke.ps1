@@ -10,6 +10,16 @@ $Out = (Resolve-Path $Out).Path
 $exe = "$Bundle\bin\clips.exe"
 $fails = [Collections.Generic.List[string]]::new()
 function Check($ok, $what) { if ($ok) { Write-Host "ok   $what" } else { Write-Host "FAIL $what"; $fails.Add($what) } }
+# Start a program and wait for that process only (PowerShell 7's Start-Process -Wait also waits for
+# everything it leaves running, like the recorder an installer starts), killing it after $secs.
+function Run($file, $argv, $secs = 120, $stdout) {
+  $o = @{ FilePath = $file; PassThru = $true }
+  if ($argv) { $o.ArgumentList = $argv }
+  if ($stdout) { $o.RedirectStandardOutput = $stdout }
+  $p = Start-Process @o; $null = $p.Handle
+  if (-not $p.WaitForExit($secs * 1000)) { $p.Kill(); Check $false "$(Split-Path -Leaf $file) $argv finished within $secs s" }
+  $p
+}
 
 # A profile of its own, and nothing from a development setup on PATH.
 $env:XDG_DATA_HOME = "$Out\profile\data"; $env:XDG_CONFIG_HOME = "$Out\profile\config"; $env:XDG_CACHE_HOME = "$Out\profile\cache"
@@ -72,7 +82,7 @@ $gui = Start-Process $exe -PassThru -RedirectStandardError "$Out\app.log"
 Remove-Item Env:CLIPS_SHOT, Env:CLIPS_DELAY, Env:CLIPS_OPEN, Env:CLIPS_SHOT_AFTER
 Start-Sleep 12
 Check (-not $rec.HasExited) "recorder keeps running"
-$second = Start-Process $exe -ArgumentList "--recorder" -PassThru -Wait
+$second = Run $exe "--recorder" 30
 Check ($second.ExitCode -eq 0) "a second recorder exits (one instance)"
 
 # Drag the playing video out of Clips onto another app (a Windows Forms drop target, like Discord or Explorer).
@@ -108,7 +118,7 @@ if ($Audio) {
 Screen "desktop-with-tray"
 [Keys]::Chord(0x12, 0x78)   # Alt+F9: save a clip
 Start-Sleep 6
-$cli = Start-Process $exe -ArgumentList "--save" -PassThru -Wait -RedirectStandardOutput "$Out\cli-save.txt"
+$cli = Run $exe "--save" 60 "$Out\cli-save.txt"
 Check ($cli.ExitCode -eq 0) "clips --save works ($(Get-Content "$Out\cli-save.txt"))"
 [Keys]::Chord(0x12, 0x7A)   # Alt+F11: start recording
 Start-Sleep 5
@@ -159,15 +169,15 @@ if ($saved.Count) {
 
 if ($Installer) {
   $app = "$env:LOCALAPPDATA\Programs\Clips"
-  Start-Process (Resolve-Path $Installer).Path -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER" -Wait
+  $null = Run (Resolve-Path $Installer).Path @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER") 300
   Check (Test-Path "$app\bin\clips.exe") "installer puts Clips in $app"
   Check (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Clips.lnk") "Start menu shortcut"
   $env:CLIPS_SHOT = "$Out\installed-app.png"; $env:CLIPS_DELAY = "4"; $env:CLIPS_SHOT_AFTER = "2"
-  $i = Start-Process "$app\bin\clips.exe" -PassThru -Wait
+  $null = Run "$app\bin\clips.exe" $null 60
   Remove-Item Env:CLIPS_SHOT
   Check (Test-Path "$Out\installed-app.png") "installed app starts"
   $un = Get-ChildItem "$app\unins*.exe" | Select-Object -First 1
-  Start-Process $un.FullName -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait
+  $null = Run $un.FullName @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") 300
   Start-Sleep 3
   Check (-not (Test-Path $app)) "uninstall removes everything"
 }

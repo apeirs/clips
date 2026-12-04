@@ -86,6 +86,7 @@ jobs:
         uses: LABSN/sound-ci-helpers@v1
 
       - name: End-to-end test on the runner's desktop
+        timeout-minutes: 20
         shell: pwsh
         run: |
           $audio = '${{ steps.sound.outcome }}' -eq 'success'
