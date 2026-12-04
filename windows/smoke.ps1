@@ -36,6 +36,8 @@ public static class Mouse {
   [DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, uint d, UIntPtr e);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint f);
+  public static void OnTop(IntPtr h, bool on) { SetWindowPos(h, new IntPtr(on ? -1 : -2), 0, 0, 0, 0, 3); }
   public struct RECT { public int L, T, R, B; }
   public static void Drag(int x0, int y0, int x1, int y1) {
     // At a hand's pace: a runner without a GPU can take a second to handle the press.
@@ -121,6 +123,8 @@ Screen "drop-ready"
 Write-Host "drop target: exited=$($drop.HasExited) window=$((Get-Process -Id $drop.Id -ErrorAction SilentlyContinue).MainWindowHandle) $(Get-Content "$Out\drop.log", "$Out\drop-err.log" -ErrorAction SilentlyContinue)"
 $h = (Get-Process -Id $gui.Id).MainWindowHandle
 $r = New-Object Mouse+RECT; [void][Mouse]::GetWindowRect($h, [ref]$r); [void][Mouse]::SetForegroundWindow($h)
+# Runner pop-ups (WSL's update prompt) can open over Clips mid-test: pin Clips, then the drop window, on top.
+[Mouse]::OnTop($h, $true); [Mouse]::OnTop((Get-Process -Id $drop.Id).MainWindowHandle, $true)
 $sa = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
 Start-Sleep 1
 Write-Host "window $($r.L),$($r.T)-$($r.R),$($r.B); screen $($sa.Right)x$($sa.Bottom)"
@@ -136,6 +140,7 @@ Start-Sleep 2
 $dropped = Get-Content "$Out\dropped.txt" -ErrorAction SilentlyContinue
 Check ($dropped -like "*moving.mp4") "dragging Drag to Share drops the clip file into another app ($dropped)"
 if (-not $drop.HasExited) { $drop.Kill() }
+[Mouse]::OnTop($h, $false)
 
 if ($Audio) {
   # 440 Hz from a renamed copy of PowerShell (desktop sound); 880 Hz from Windows PowerShell and 660 Hz from
