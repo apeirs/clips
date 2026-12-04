@@ -109,12 +109,14 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 `$t = New-Object Windows.Forms.Timer; `$t.Interval = 60000; `$t.Add_Tick({ `$f.Close() }); `$t.Start()
 # Started with a hidden console, Windows applies that to the first window shown too: show it again.
 Add-Type -Namespace W -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);'
-`$s = New-Object Windows.Forms.Timer; `$s.Interval = 300; `$s.Add_Tick({ `$s.Stop(); [void][W.U]::ShowWindow(`$f.Handle, 1); `$f.TopMost = `$true }); `$s.Start()
+`$s = New-Object Windows.Forms.Timer; `$s.Interval = 300; `$s.Add_Tick({ `$s.Stop(); [void][W.U]::ShowWindow(`$f.Handle, 1); `$f.TopMost = `$true; [Console]::WriteLine("shown: visible=`$(`$f.Visible) at `$(`$f.Bounds)") }); `$s.Start()
 [Windows.Forms.Application]::Run(`$f)
 "@
 Set-Content "$Out\droptarget.ps1" $dropScript
-$drop = Start-Process powershell.exe -ArgumentList "-NoProfile", "-STA", "-File", "$Out\droptarget.ps1" -WindowStyle Hidden -PassThru
+$drop = Start-Process powershell.exe -ArgumentList "-NoProfile", "-STA", "-File", "$Out\droptarget.ps1" -WindowStyle Hidden -PassThru -RedirectStandardOutput "$Out\drop.log" -RedirectStandardError "$Out\drop-err.log"
 Start-Sleep 3
+Screen "drop-ready"
+Write-Host "drop target: exited=$($drop.HasExited) window=$((Get-Process -Id $drop.Id -ErrorAction SilentlyContinue).MainWindowHandle) $(Get-Content "$Out\drop.log", "$Out\drop-err.log" -ErrorAction SilentlyContinue)"
 $h = (Get-Process -Id $gui.Id).MainWindowHandle
 $r = New-Object Mouse+RECT; [void][Mouse]::GetWindowRect($h, [ref]$r); [void][Mouse]::SetForegroundWindow($h)
 $sa = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
