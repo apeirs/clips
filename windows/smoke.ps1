@@ -77,6 +77,7 @@ Set-Content "$env:XDG_DATA_HOME\clips\library.json" "{`"version`":2,`"clips`":{}
 & "$Bundle\bin\ffmpeg.exe" -v error -y -f lavfi -i "testsrc2=size=1280x720:rate=30:duration=90" -f lavfi -i "sine=frequency=300:duration=90" -c:v libx264 -preset ultrafast -c:a aac -shortest "$clips\moving.mp4"
 Check (Test-Path "$clips\moving.mp4") "test video made with the bundled ffmpeg"
 
+Screen "desktop-at-start"
 $rec = Start-Process $exe -ArgumentList "--recorder" -PassThru -RedirectStandardError "$Out\recorder.log"
 Start-Sleep 3
 $env:CLIPS_SHOT = "$Out\app-playing.png"; $env:CLIPS_DELAY = "4"; $env:CLIPS_OPEN = "0"; $env:CLIPS_SHOT_AFTER = "40"
@@ -111,8 +112,8 @@ Screen "after-drag"
 $dropped = Get-Content "$Out\dropped.txt" -ErrorAction SilentlyContinue
 Check ($dropped -like "*moving.mp4") "dragging the video drops the clip file into another app ($dropped)"
 Remove-Item "$Out\dropped.txt" -ErrorAction SilentlyContinue
-# The Drag to Share button, bottom right of the player.
-[Mouse]::Drag($r.R - 290, $r.B - 50, 150, 360)
+# The Drag to Share button, bottom right of the player (the window rectangle includes a 25 px shadow).
+[Mouse]::Drag($r.R - 297, $r.B - 70, 150, 360)
 Start-Sleep 2
 $dropped = Get-Content "$Out\dropped.txt" -ErrorAction SilentlyContinue
 Check ($dropped -like "*moving.mp4") "dragging Drag to Share drops the clip file into another app ($dropped)"
