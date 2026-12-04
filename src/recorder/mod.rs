@@ -178,6 +178,12 @@ fn clip_length(r: &Recorder) -> String {
     if r.seconds % 60 == 0 { format!("{} min", r.seconds / 60) } else { format!("{} s", r.seconds) }
 }
 
+/// Can this accelerator be a global shortcut here? Windows hotkeys take only keys with a
+/// virtual-key code; the Linux recorder takes any key GTK reports.
+pub fn shortcut_ok(accel: &str) -> bool {
+    !cfg!(windows) || win_hotkey(accel).is_some()
+}
+
 /// A GTK accelerator ("<Alt>F9", "<Control><Shift>s", "Scroll_Lock") as Windows hotkey modifiers and
 /// virtual-key code.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -354,6 +360,9 @@ mod tests {
         assert_eq!(win_hotkey("<Alt>KP_5"), Some((1, 0x65)));
         assert_eq!(win_hotkey("<Hyperx>F9"), None);
         assert_eq!(win_hotkey("dead_acute"), None);
+        // What an older Clips saved for Alt+D on US International.
+        assert_eq!(win_hotkey("<Alt>eth"), None);
+        assert_eq!(win_hotkey("<Alt>d"), Some((1, b'D' as u32)));
     }
 
     #[test]

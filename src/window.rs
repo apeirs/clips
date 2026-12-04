@@ -1487,7 +1487,7 @@ impl Ui {
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let d = dialog.clone();
-        keys.connect_key_pressed(move |_, key, _, state| {
+        keys.connect_key_pressed(move |ctl, key, code, state| {
             let mods = state & gtk::accelerator_get_default_mod_mask();
             if key == gdk::Key::Escape && mods.is_empty() {
                 d.close();
@@ -1497,8 +1497,27 @@ impl Ui {
             if modifier_only {
                 return glib::Propagation::Proceed;
             }
-            done(gtk::accelerator_name(key.to_lower(), mods).to_string());
-            d.close();
+            // With Alt or AltGr held, some layouts turn a key into another character (Alt+D is "ð" on
+            // US International). A global shortcut is about the key, so use the key's plain character.
+            let plain = ctl
+                .widget()
+                .map(|w| w.display())
+                .and_then(|disp| disp.map_keycode(code))
+                .and_then(|keys| keys.into_iter().filter(|(k, _)| k.level() == 0).min_by_key(|(k, _)| k.group()).map(|(_, v)| v));
+            let accel = [plain, Some(key)]
+                .into_iter()
+                .flatten()
+                .map(|k| gtk::accelerator_name(k.to_lower(), mods).to_string())
+                .find(|a| crate::recorder::shortcut_ok(a));
+            match accel {
+                Some(a) => {
+                    done(a);
+                    d.close();
+                }
+                None => {
+                    d.set_body("That key can't be used as a global shortcut. Try a function key (like F9), or Alt plus a letter or number.\nEsc cancels.");
+                }
+            }
             glib::Propagation::Stop
         });
         dialog.add_controller(keys);

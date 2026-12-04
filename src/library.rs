@@ -96,6 +96,20 @@ impl Store {
             store.version = VERSION;
             store.save();
         }
+        // Repair a shortcut an older version could save that Windows can't register: the character a
+        // keyboard layout makes with Alt held, such as "<Alt>eth" for Alt+D on US International.
+        let r = &mut store.recorder;
+        let defaults = crate::recorder::Recorder::default();
+        let mut fixed = false;
+        for (key, default) in [(&mut r.save_key, defaults.save_key), (&mut r.record_key, defaults.record_key)] {
+            if !key.is_empty() && !crate::recorder::shortcut_ok(key) {
+                *key = default;
+                fixed = true;
+            }
+        }
+        if fixed {
+            store.save();
+        }
         store
     }
 

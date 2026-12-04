@@ -145,12 +145,26 @@ fn now_rt(s: &Shared) -> u64 {
     s.clock.time().nseconds().saturating_sub(s.base.nseconds())
 }
 
-/// One element with only the properties it has (encoders differ in what they offer).
+/// One element with only the properties it has and the values it accepts (encoders differ in what
+/// they offer: `tune` is "zerolatency" on x264enc but "ultra-low-latency" on NVIDIA's encoders). The
+/// first accepted value of a property wins; values it doesn't take are skipped.
 fn element(factory: &str, props: &[(&str, String)]) -> Option<gst::Element> {
     let e = gst::ElementFactory::make(factory).build().ok()?;
+    let mut done: Vec<&str> = vec![];
     for (k, v) in props {
-        if e.find_property(k).is_some() {
-            e.set_property_from_str(k, v);
+        if done.contains(k) {
+            continue;
+        }
+        let Some(pspec) = e.find_property(k) else { continue };
+        if !pspec.flags().contains(gst::glib::ParamFlags::WRITABLE) {
+            continue;
+        }
+        match <gst::glib::Value as gst::prelude::GstValueExt>::deserialize(v, pspec.value_type()) {
+            Ok(value) if pspec.value_type() == value.type_() || value.type_().is_a(pspec.value_type()) => {
+                e.set_property_from_value(k, &value);
+                done.push(k);
+            }
+            _ => eprintln!("{factory}: skipping {k}={v} (not supported here)"),
         }
     }
     Some(e)
@@ -174,6 +188,8 @@ fn encoder(name: &str, fps: u32, kbps: u32) -> Option<gst::Element> {
         ("low-latency", "true".into()),
         ("zerolatency", "true".into()),
         ("tune", "zerolatency".into()),
+        ("tune", "ultra-low-latency".into()),
+        ("tune", "low-latency".into()),
         ("speed-preset", "superfast".into()),
         ("complexity", "low".into()),
     ];
