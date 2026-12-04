@@ -114,7 +114,8 @@ Add-Type -Namespace W -Name U -MemberDefinition '[DllImport("user32.dll")] publi
 "@
 Set-Content "$Out\droptarget.ps1" $dropScript
 $drop = Start-Process powershell.exe -ArgumentList "-NoProfile", "-STA", "-File", "$Out\droptarget.ps1" -WindowStyle Hidden -PassThru -RedirectStandardOutput "$Out\drop.log" -RedirectStandardError "$Out\drop-err.log"
-Start-Sleep 3
+WaitFor "the drop window shows" 90 { Select-String -Quiet "shown:" "$Out\drop.log" -ErrorAction SilentlyContinue }
+Start-Sleep 1
 Screen "drop-ready"
 Write-Host "drop target: exited=$($drop.HasExited) window=$((Get-Process -Id $drop.Id -ErrorAction SilentlyContinue).MainWindowHandle) $(Get-Content "$Out\drop.log", "$Out\drop-err.log" -ErrorAction SilentlyContinue)"
 $h = (Get-Process -Id $gui.Id).MainWindowHandle
