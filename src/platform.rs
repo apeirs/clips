@@ -130,11 +130,12 @@ pub fn drag_file(path: PathBuf) {
         use windows::Win32::System::Ole::{IDropSource, DROPEFFECT_COPY};
         use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
         let held = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0 };
-        if held {
-            if let Ok(obj) = shell_data_object(&path) {
-                // Copy only: a drop must never move the clip out of the library.
-                let _ = unsafe { windows::Win32::UI::Shell::SHDoDragDrop(None, &obj, None::<&IDropSource>, DROPEFFECT_COPY) };
-            }
+        if !held {
+            eprintln!("drag: button already up");
+        } else {
+            // Copy only: a drop must never move the clip out of the library.
+            let r = shell_data_object(&path).and_then(|obj| unsafe { windows::Win32::UI::Shell::SHDoDragDrop(None, &obj, None::<&IDropSource>, DROPEFFECT_COPY) });
+            eprintln!("drag: {} -> {r:?}", path.display());
         }
         DRAGGING.with(|d| d.set(false));
     });

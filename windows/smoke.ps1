@@ -91,10 +91,10 @@ Check ($second.ExitCode -eq 0) "a second recorder exits (one instance)"
 $dropScript = @"
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 `$f = New-Object Windows.Forms.Form; `$f.Text = 'Drop here'; `$f.TopMost = `$true; `$f.AllowDrop = `$true; `$f.StartPosition = 'Manual'
-`$s = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea; `$f.Size = New-Object Drawing.Size(300, 220); `$f.Location = New-Object Drawing.Point((`$s.Right - 320), (`$s.Bottom - 240))
+`$f.Size = New-Object Drawing.Size(240, 200); `$f.Location = New-Object Drawing.Point(30, 260)
 `$f.Add_DragEnter({ if (`$_.Data.GetDataPresent('FileDrop')) { `$_.Effect = 'Copy' } })
-`$f.Add_DragDrop({ Set-Content '$Out\dropped.txt' (`$_.Data.GetData('FileDrop') -join "``n"); `$f.Close() })
-`$t = New-Object Windows.Forms.Timer; `$t.Interval = 30000; `$t.Add_Tick({ `$f.Close() }); `$t.Start()
+`$f.Add_DragDrop({ Add-Content '$Out\dropped.txt' (`$_.Data.GetData('FileDrop') -join "``n") })
+`$t = New-Object Windows.Forms.Timer; `$t.Interval = 60000; `$t.Add_Tick({ `$f.Close() }); `$t.Start()
 [Windows.Forms.Application]::Run(`$f)
 "@
 Set-Content "$Out\droptarget.ps1" $dropScript
@@ -104,11 +104,18 @@ $h = (Get-Process -Id $gui.Id).MainWindowHandle
 $r = New-Object Mouse+RECT; [void][Mouse]::GetWindowRect($h, [ref]$r); [void][Mouse]::SetForegroundWindow($h)
 $sa = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
 Start-Sleep 1
-[Mouse]::Drag([int](($r.L + $r.R) / 2 + 60), [int]($r.T + ($r.B - $r.T) * 0.4), $sa.Right - 170, $sa.Bottom - 110)
+Write-Host "window $($r.L),$($r.T)-$($r.R),$($r.B); screen $($sa.Right)x$($sa.Bottom)"
+[Mouse]::Drag([int](($r.L + $r.R) / 2 + 60), [int]($r.T + ($r.B - $r.T) * 0.4), 150, 360)
 Start-Sleep 2
 Screen "after-drag"
 $dropped = Get-Content "$Out\dropped.txt" -ErrorAction SilentlyContinue
 Check ($dropped -like "*moving.mp4") "dragging the video drops the clip file into another app ($dropped)"
+Remove-Item "$Out\dropped.txt" -ErrorAction SilentlyContinue
+# The Drag to Share button, bottom right of the player.
+[Mouse]::Drag($r.R - 290, $r.B - 50, 150, 360)
+Start-Sleep 2
+$dropped = Get-Content "$Out\dropped.txt" -ErrorAction SilentlyContinue
+Check ($dropped -like "*moving.mp4") "dragging Drag to Share drops the clip file into another app ($dropped)"
 if (-not $drop.HasExited) { $drop.Kill() }
 
 if ($Audio) {
@@ -135,6 +142,7 @@ Check ($rec.WaitForExit(15000)) "recorder quits on request"
 if (-not $gui.WaitForExit(60000)) { $gui.Kill() }
 Check (Test-Path "$Out\app-playing.png") "app screenshot"
 Get-Content "$Out\recorder.log" | Write-Host
+Get-Content "$Out\app.log" | Where-Object { $_ -notmatch "Theme parser|^\s*$" } | Write-Host
 
 # The files.
 $saved = @(Get-ChildItem -Recurse $clips -File -Filter "Clip_*.mp4")
