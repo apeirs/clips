@@ -245,7 +245,8 @@ if ($Installer) {
     WaitFor "the new version opens" 60 { & $gui }
     Check ((Get-Item "$app\bin\clips.exe").VersionInfo.ProductVersion -eq $latest) "Clips $latest is installed"
     Check (& $gui) "Clips opens again after the update"
-    Check (-not (Get-ChildItem $updates -File -ErrorAction SilentlyContinue)) "the installer is cleaned up"
+    Check (-not (Get-ChildItem "$updates\*.exe" -ErrorAction SilentlyContinue)) "the installer is cleaned up"
+    Get-Content "$updates\install.log" -ErrorAction SilentlyContinue | Out-File "$Out\install.log"
     Start-Sleep 5
     Screen "updated-app"
     Get-Process clips, gdbus -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$app\*" } | Stop-Process -Force

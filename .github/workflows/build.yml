@@ -130,6 +130,7 @@ jobs:
           path: |
             smoke/*.png
             smoke/*.log
+            smoke/*.txt
             smoke/Clips/Clip_*.mp4
             smoke/Clips/**/Clip_*.mp4
             smoke/Clips/**/Recording_*.mp4

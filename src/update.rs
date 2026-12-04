@@ -46,8 +46,8 @@ pub enum Kind {
 
 pub fn kind() -> Kind {
     let Ok(exe) = std::env::current_exe() else { return Kind::Manual };
-    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
-    let dev = exe.components().any(|c| c.as_os_str() == "target");
+    // Canonical only for this test: on Windows it is a \\?\ path, which PowerShell and installers don't take.
+    let dev = std::fs::canonicalize(&exe).unwrap_or(exe.clone()).components().any(|c| c.as_os_str() == "target");
     if dev && std::env::var_os("CLIPS_UPDATE_FROM").is_none() {
         return Kind::Manual;
     }
@@ -220,33 +220,39 @@ pub fn install_and_exit(installer: &Path, reopen: bool) -> Result<(), String> {
     crate::recorder::stop_recorder();
     // Taken: a second start while this runs doesn't start it again (still an .exe, so it can run).
     let running = installer.with_extension("installing.exe");
-    std::fs::rename(installer, &running).map_err(|e| e.to_string())?;
     let q = |p: &Path| p.display().to_string().replace('\'', "''");
+    let log = installer.with_file_name("install.log");
     let script = format!(
-        "Wait-Process -Id {pid} -Timeout 30 -ErrorAction SilentlyContinue; \
+        "& {{ Wait-Process -Id {pid} -Timeout 30 -ErrorAction SilentlyContinue; \
          $app = '{app}'; \
          for ($i = 0; $i -lt 120 -and (Get-Process clips -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -like \"$app\\*\" }}); $i++) {{ Start-Sleep -Milliseconds 250 }}; \
          Get-Process clips, gdbus -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -like \"$app\\*\" }} | Stop-Process -Force; \
          (Start-Process -PassThru '{setup}' -ArgumentList '{quiet}', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', '/CLOSEAPPLICATIONS').WaitForExit(); \
          Remove-Item -Force '{setup}' -ErrorAction SilentlyContinue; \
-         {reopen}",
+         {reopen} }} *> '{log}'",
         pid = std::process::id(),
         app = q(&app),
         setup = q(&running),
         // Opening again: show the installer's progress. Closing: stay out of sight.
         quiet = if reopen { "/SILENT" } else { "/VERYSILENT" },
         reopen = if reopen { format!("Start-Process '{}'", q(&app.join("bin").join("clips.exe"))) } else { String::new() },
+        log = q(&log),
     );
+    // Encoded, so no quote in a path can break the command line.
+    let encoded = gtk::glib::base64_encode(&script.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>());
     let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     Command::new(root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
-        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", &script])
-        .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded.as_str()])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .env_remove("CLIPS_UPDATE_FROM")
         .spawn()
         .map_err(|e| e.to_string())?;
-    Ok(())
+    // The helper waits for this process to exit before it uses the file.
+    std::fs::rename(installer, &running).map_err(|e| e.to_string())
 }
 
 /// Check for updates when Clips opens? Not when turned off, nor in test runs (unless they test this).
