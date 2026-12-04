@@ -121,6 +121,11 @@ fn now() -> i64 {
 pub fn build(app: &adw::Application) {
     let store = Store::load();
     let (w, h, maximized) = store.window.unwrap_or((1360, 860, false));
+    // Never open bigger than the screen (Windows doesn't shrink a window that doesn't fit).
+    let (w, h) = match gdk::Display::default().and_then(|d| d.monitors().item(0)).and_downcast::<gdk::Monitor>() {
+        Some(m) => (w.min(m.geometry().width() - 40).max(360), h.min(m.geometry().height() - 80).max(360)),
+        None => (w, h),
+    };
     let state = Rc::new(RefCell::new(State {
         store,
         objects: HashMap::new(),
@@ -960,8 +965,7 @@ impl Ui {
 
     fn copy_file(&self) {
         let Some(c) = self.current() else { return };
-        let files = gdk::FileList::from_array(&[gio::File::for_path(c.path())]);
-        self.window.clipboard().set_content(Some(&gdk::ContentProvider::for_value(&files.to_value()))).ok();
+        crate::platform::copy_file(&self.window, Path::new(&c.path()));
         self.toast("Copied — paste it into a chat or folder");
     }
 

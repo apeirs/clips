@@ -525,7 +525,16 @@ pub fn add_file_drag(widget: &impl IsA<gtk::Widget>, path: impl Fn() -> Option<P
 pub fn add_file_drag_with_icon(widget: &impl IsA<gtk::Widget>, path: impl Fn() -> Option<PathBuf> + 'static, picture: impl Fn() -> Option<gdk::Texture> + 'static) {
     let drag = gtk::DragSource::new();
     drag.set_actions(gdk::DragAction::COPY);
+    // GTK can't give a file to other apps on Windows; the shell drags it there (with its own picture).
+    #[cfg(windows)]
+    drag.connect_prepare(move |_, _, _| {
+        let _ = &picture;
+        crate::platform::drag_file(path()?);
+        None
+    });
+    #[cfg(not(windows))]
     let w = widget.as_ref().clone();
+    #[cfg(not(windows))]
     drag.connect_prepare(move |d, _, _| {
         let p = path()?;
         // The drag icon: at most 240 px wide (the player's video is huge).
@@ -936,8 +945,7 @@ pub fn dialog(parent: &impl IsA<gtk::Widget>, job: Job, name: String, settings: 
                         let copy = gtk::Button::builder().label("Copy").css_classes(["pill"]).build();
                         let o = out.clone();
                         copy.connect_clicked(move |b| {
-                            let list = gdk::FileList::from_array(&[gio::File::for_path(&o)]);
-                            b.clipboard().set_content(Some(&gdk::ContentProvider::for_value(&list.to_value()))).ok();
+                            crate::platform::copy_file(b, &o);
                             b.set_label("Copied");
                         });
                         let close = gtk::Button::builder().label("Done").css_classes(["pill", "suggested-action"]).build();

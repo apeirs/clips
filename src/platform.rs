@@ -70,3 +70,97 @@ pub fn file_id(path: &Path, md: &std::fs::Metadata) -> (u64, u64) {
         (crate::library::fnv(&p.to_string_lossy().to_lowercase()), md.len())
     }
 }
+
+/// GTK can't hand a file to other Windows apps by drag or clipboard (it never offers CF_HDROP), so on
+/// Windows both go through the shell's own data object for the file, the one Explorer uses.
+#[cfg(windows)]
+fn shell_data_object(path: &Path) -> windows::core::Result<windows::Win32::System::Com::IDataObject> {
+    use windows::Win32::System::Com::IBindCtx;
+    use windows::Win32::UI::Shell::{BHID_DataObject, IShellItem, SHCreateItemFromParsingName};
+    unsafe {
+        let _ = windows::Win32::System::Ole::OleInitialize(None);
+        let item: IShellItem = SHCreateItemFromParsingName(&windows::core::HSTRING::from(path), None::<&IBindCtx>)?;
+        item.BindToHandler(None::<&IBindCtx>, &BHID_DataObject)
+    }
+}
+
+/// Put a file on the clipboard, ready to paste into a chat or a folder.
+pub fn copy_file(widget: &impl gtk::prelude::IsA<gtk::Widget>, path: &Path) {
+    #[cfg(windows)]
+    if copy_file_native(path) {
+        return;
+    }
+    use gtk::prelude::*;
+    let list = gtk::gdk::FileList::from_array(&[gtk::gio::File::for_path(path)]);
+    widget.as_ref().clipboard().set_content(Some(&gtk::gdk::ContentProvider::for_value(&list.to_value()))).ok();
+}
+
+#[cfg(windows)]
+fn copy_file_native(path: &Path) -> bool {
+    use windows::Win32::System::Ole::{OleFlushClipboard, OleSetClipboard};
+    // Flushed, so the file stays on the clipboard after Clips closes.
+    // Another app (a clipboard manager) may hold the clipboard open for a moment.
+    let r = shell_data_object(path).and_then(|obj| {
+        let mut r = unsafe { OleSetClipboard(&obj) };
+        for _ in 0..10 {
+            if r.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            r = unsafe { OleSetClipboard(&obj) };
+        }
+        r.and_then(|_| unsafe { OleFlushClipboard() })
+    });
+    if let Err(e) = &r {
+        eprintln!("copy: {e}");
+    }
+    r.is_ok()
+}
+
+/// Windows: drag `path` into another app with the shell's drag and drop, as Explorer does. Called when
+/// GTK detects the drag; it starts once GTK's event is handled, if a mouse button is still down.
+#[cfg(windows)]
+pub fn drag_file(path: PathBuf) {
+    use std::cell::Cell;
+    thread_local!(static DRAGGING: Cell<bool> = const { Cell::new(false) });
+    if DRAGGING.with(|d| d.replace(true)) {
+        return;
+    }
+    gtk::glib::idle_add_local_once(move || {
+        use windows::Win32::System::Ole::{IDropSource, DROPEFFECT_COPY};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+        let held = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0 };
+        if held {
+            if let Ok(obj) = shell_data_object(&path) {
+                // Copy only: a drop must never move the clip out of the library.
+                let _ = unsafe { windows::Win32::UI::Shell::SHDoDragDrop(None, &obj, None::<&IDropSource>, DROPEFFECT_COPY) };
+            }
+        }
+        DRAGGING.with(|d| d.set(false));
+    });
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Ole::CF_HDROP;
+    use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+
+    #[test]
+    #[ignore = "replaces the clipboard; CI runs it"]
+    fn copied_file_pastes_into_other_apps() {
+        let f = std::env::temp_dir().join("Clips clipboard test ø.mp4");
+        std::fs::write(&f, b"x").unwrap();
+        assert!(super::copy_file_native(&f));
+        let mut buf = [0u16; 1024];
+        let n = unsafe {
+            OpenClipboard(None).unwrap();
+            let h = GetClipboardData(CF_HDROP.0 as u32);
+            let n = h.map(|h| DragQueryFileW(HDROP(h.0), 0, Some(&mut buf))).unwrap_or(0);
+            CloseClipboard().unwrap();
+            n
+        };
+        std::fs::remove_file(&f).ok();
+        assert_eq!(String::from_utf16_lossy(&buf[..n as usize]), f.to_string_lossy());
+    }
+}

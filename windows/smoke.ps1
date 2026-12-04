@@ -62,7 +62,9 @@ function Tone($freq, $secs, $player) {
 }
 function Probe($f, $what) { & "$Bundle\bin\ffprobe.exe" -v error -show_entries $what -of csv=p=0 $f }
 function Level($f, $track, $freq) {
-  $af = if ($freq) { "bandpass=f=$($freq):width_type=h:w=60,volumedetect" } else { "volumedetect" }
+  # Three narrow band-passes: one is not steep enough to keep a tone an octave away out.
+  $bp = "bandpass=f=$($freq):width_type=h:w=30"
+  $af = if ($freq) { "$bp,$bp,$bp,volumedetect" } else { "volumedetect" }
   $o = & "$Bundle\bin\ffmpeg.exe" -hide_banner -nostdin -i $f -map "0:a:$track" -af $af -f null NUL 2>&1 | Select-String "max_volume: (-?[\d.]+)"
   if ($o) { [double]$o.Matches[0].Groups[1].Value } else { -999 }
 }
