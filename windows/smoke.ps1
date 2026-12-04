@@ -38,9 +38,10 @@ public static class Mouse {
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   public struct RECT { public int L, T, R, B; }
   public static void Drag(int x0, int y0, int x1, int y1) {
-    SetCursorPos(x0, y0); System.Threading.Thread.Sleep(200); mouse_event(2, 0, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(150);
-    for (int i = 1; i <= 30; i++) { SetCursorPos(x0 + (x1 - x0) * i / 30, y0 + (y1 - y0) * i / 30); mouse_event(1, 0, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(30); }
-    System.Threading.Thread.Sleep(400); mouse_event(4, 0, 0, 0, UIntPtr.Zero); } }
+    // At a hand's pace: a runner without a GPU can take a second to handle the press.
+    SetCursorPos(x0, y0); System.Threading.Thread.Sleep(300); mouse_event(2, 0, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(1000);
+    for (int i = 1; i <= 30; i++) { SetCursorPos(x0 + (x1 - x0) * i / 30, y0 + (y1 - y0) * i / 30); mouse_event(1, 0, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(80); }
+    System.Threading.Thread.Sleep(1500); mouse_event(4, 0, 0, 0, UIntPtr.Zero); } }
 public static class Keys { [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
   public static void Chord(byte mod, byte key) { keybd_event(mod, 0, 0, UIntPtr.Zero); keybd_event(key, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(60);
     keybd_event(key, 0, 2, UIntPtr.Zero); keybd_event(mod, 0, 2, UIntPtr.Zero); } }
