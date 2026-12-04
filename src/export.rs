@@ -518,13 +518,34 @@ pub fn gpu_available() -> bool {
 
 /// Let `widget` be dragged into other apps (Discord, a chat, Files) as the file `path()`.
 pub fn add_file_drag(widget: &impl IsA<gtk::Widget>, path: impl Fn() -> Option<PathBuf> + 'static) {
+    add_file_drag_with_icon(widget, path, || None);
+}
+
+/// Like `add_file_drag`, with a picture for the drag icon (else a picture of the widget).
+pub fn add_file_drag_with_icon(widget: &impl IsA<gtk::Widget>, path: impl Fn() -> Option<PathBuf> + 'static, picture: impl Fn() -> Option<gdk::Texture> + 'static) {
     let drag = gtk::DragSource::new();
     drag.set_actions(gdk::DragAction::COPY);
     let w = widget.as_ref().clone();
     drag.connect_prepare(move |d, _, _| {
         let p = path()?;
-        let icon = gtk::WidgetPaintable::new(Some(&w));
-        d.set_icon(Some(&icon), w.width() / 2, w.height() / 2);
+        // The drag icon: at most 240 px wide (the player's video is huge).
+        let (pw, ph) = match picture() {
+            Some(ref t) => (t.width() as f32, t.height() as f32),
+            None => (w.width() as f32, w.height() as f32),
+        };
+        let k = (240.0 / pw.max(1.0)).min(1.0);
+        let (iw, ih) = (pw * k, ph * k);
+        let snap = gtk::Snapshot::new();
+        match picture() {
+            Some(t) => snap.append_texture(&t, &gtk::graphene::Rect::new(0.0, 0.0, iw, ih)),
+            None => {
+                snap.scale(k, k);
+                gtk::WidgetPaintable::new(Some(&w)).snapshot(&snap, pw as f64, ph as f64);
+            }
+        }
+        if let Some(icon) = snap.to_paintable(Some(&gtk::graphene::Size::new(iw, ih))) {
+            d.set_icon(Some(&icon), (iw / 2.0) as i32, (ih / 2.0) as i32);
+        }
         let list = gdk::FileList::from_array(&[gio::File::for_path(&p)]);
         Some(gdk::ContentProvider::for_value(&list.to_value()))
     });

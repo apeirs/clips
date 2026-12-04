@@ -20,7 +20,7 @@ A native GTK4 / libadwaita clip library, instant-replay recorder and clip editor
   quality or a target file size (two-pass, e.g. 10 MB for Discord), encoding speed, mixed or separate audio
   tracks, audio bitrate, loudness normalization, fades, file name and folder. Shows the expected size before you
   export and progress while it runs. The NVIDIA encoder is offered when ffmpeg and the driver support it.
-- **Drag and drop**: drag a card, the player's "Drag to Share" pill or a finished export straight into Discord,
+- **Drag and drop**: drag a card, the playing video, the "Drag to Share" pill or a finished export straight into Discord,
   a chat or a folder.
 
 ## Keys

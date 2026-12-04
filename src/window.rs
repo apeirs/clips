@@ -208,7 +208,7 @@ pub fn build(app: &adw::Application) {
         item.set_child(Some(&card));
         // Drag a card into Discord, a chat or a folder to share the file.
         let li = item.downgrade();
-        crate::export::add_file_drag(&frame, move || li.upgrade()?.item().and_downcast::<ClipObject>().map(|c| PathBuf::from(c.path())));
+        crate::export::add_file_drag(&card, move || li.upgrade()?.item().and_downcast::<ClipObject>().map(|c| PathBuf::from(c.path())));
         let e = item.property_expression("item");
         e.chain_property::<ClipObject>("thumb-file").bind(&picture, "file", gtk::Widget::NONE);
         e.chain_property::<ClipObject>("duration-text").bind(&badge, "label", gtk::Widget::NONE);
@@ -430,6 +430,14 @@ pub fn build(app: &adw::Application) {
     // Dragging the grip shares the clip that's open.
     let u = Rc::downgrade(&ui);
     crate::export::add_file_drag(&grip, move || u.upgrade()?.current().map(|c| PathBuf::from(c.path())));
+    // So does dragging the video itself (clicks still pause, the seek bar still seeks).
+    let u = Rc::downgrade(&ui);
+    let u2 = Rc::downgrade(&ui);
+    crate::export::add_file_drag_with_icon(
+        &ui.player.video,
+        move || u.upgrade()?.current().map(|c| PathBuf::from(c.path())),
+        move || gdk::Texture::from_file(&u2.upgrade()?.current()?.thumb_file()?).ok(),
+    );
 
     // ---- signals
     let u = ui.clone();
