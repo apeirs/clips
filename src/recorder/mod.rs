@@ -158,7 +158,10 @@ fn refresh_app() {
         2000,
         gtk::gio::Cancellable::NONE,
     ) {
-        eprintln!("refresh: {e}");
+        // ServiceUnknown just means the Clips window isn't open; it rescans when it opens.
+        if !e.message().contains("ServiceUnknown") {
+            eprintln!("refresh: {e}");
+        }
     }
 }
 

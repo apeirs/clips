@@ -199,6 +199,8 @@ fn video_pipeline(s: &Arc<Shared>, enc_name: &str, gpu_memory: bool) -> Option<g
     let rate = gst::Caps::builder("video/x-raw").features(["memory:D3D11Memory"]).field("framerate", gst::Fraction::new(s.fps as i32, 1)).build();
     let f1 = element("capsfilter", &[])?;
     f1.set_property("caps", &rate);
+    // Some screens deliver pictures off the frame grid, even out of order; this keeps the file at a steady rate.
+    let steady = element("videorate", &[])?;
     let q = element("queue", &[("max-size-buffers", "3".into()), ("max-size-bytes", "0".into()), ("max-size-time", "0".into()), ("leaky", "downstream".into())])?;
     let conv = element("d3d11convert", &[])?;
     let nv12 = gst::Caps::builder("video/x-raw").features(["memory:D3D11Memory"]).field("format", "NV12").build();
@@ -209,7 +211,7 @@ fn video_pipeline(s: &Arc<Shared>, enc_name: &str, gpu_memory: bool) -> Option<g
     let f3 = element("capsfilter", &[])?;
     f3.set_property("caps", gst::Caps::builder("video/x-h264").field("stream-format", "avc").field("alignment", "au").build());
     let sink = gst_app::AppSink::builder().sync(false).max_buffers(30).drop(false).build();
-    let mut chain = vec![src, f1, q, conv, f2];
+    let mut chain = vec![src, f1, steady, q, conv, f2];
     if !gpu_memory {
         chain.push(element("d3d11download", &[])?);
         let f = element("capsfilter", &[])?;

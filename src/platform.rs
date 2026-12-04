@@ -160,7 +160,9 @@ mod tests {
             CloseClipboard().unwrap();
             n
         };
+        // Same file, whichever form (TEMP may be a short 8.3 path).
+        let pasted = std::fs::canonicalize(String::from_utf16_lossy(&buf[..n as usize]));
+        assert_eq!(pasted.ok(), std::fs::canonicalize(&f).ok());
         std::fs::remove_file(&f).ok();
-        assert_eq!(String::from_utf16_lossy(&buf[..n as usize]), f.to_string_lossy());
     }
 }
