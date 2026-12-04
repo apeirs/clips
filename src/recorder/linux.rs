@@ -2,7 +2,7 @@
 //! and an IPC socket. `clips --save` asks it to save the buffer, files the clip under the game
 //! that is running, and plays a sound; `clips --record` starts/stops a full recording.
 
-use serde::{Deserialize, Serialize};
+use super::*;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -14,40 +14,6 @@ const UNIT: &str = "clips-replay.service";
 const KEYS_SCHEMA: &str = "org.gnome.settings-daemon.plugins.media-keys";
 const KEY_SCHEMA: &str = "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding";
 const KEY_BASE: &str = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/";
-
-#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
-#[serde(default)]
-pub struct Recorder {
-    pub enabled: bool,
-    /// Replay buffer length; a saved clip is this long.
-    pub seconds: u32,
-    pub fps: u32,
-    /// GPU Screen Recorder quality: medium, high, very_high, ultra.
-    pub quality: String,
-    pub mic: bool,
-    /// Apps recorded on their own audio track (names from `--list-application-audio`), e.g. Discord voice.
-    pub apart: Vec<String>,
-    pub save_key: String,
-    pub record_key: String,
-    pub dir: PathBuf,
-}
-
-impl Default for Recorder {
-    fn default() -> Self {
-        Recorder {
-            enabled: false,
-            seconds: 60,
-            fps: 60,
-            quality: "very_high".into(),
-            mic: false,
-            // Discord voice on its own track, so a clip can be shared without the call.
-            apart: vec!["WEBRTC VoiceEngine".into()],
-            save_key: "<Alt>F9".into(),
-            record_key: "<Alt>F11".into(),
-            dir: gtk::glib::home_dir().join("Videos").join("Clips"),
-        }
-    }
-}
 
 fn runtime_dir() -> PathBuf {
     gtk::glib::user_runtime_dir()
@@ -62,47 +28,8 @@ fn recording_flag() -> PathBuf {
     runtime_dir().join("clips-recording")
 }
 
-fn buffer_dir(r: &Recorder) -> PathBuf {
-    r.dir.join(".incoming")
-}
-
 fn unit_path() -> PathBuf {
     gtk::glib::user_config_dir().join("systemd/user").join(UNIT)
-}
-
-/// The application behind an audio stream name.
-pub fn app_label(app: &str) -> String {
-    match app {
-        "WEBRTC VoiceEngine" => "Discord".into(),
-        a => a.strip_prefix("PipeWire ALSA [").and_then(|a| a.strip_suffix(']')).unwrap_or(a).to_string(),
-    }
-}
-
-/// Name an audio track after the application it came from, from its title or handler tag (GPU Screen
-/// Recorder, SteelSeries, Discord and others). Desktop or game sound is named after `game`, the clip's game.
-/// None when the tag says nothing useful.
-pub fn track_label(tag: &str, game: &str) -> Option<String> {
-    let game = if game.is_empty() { "Desktop" } else { game };
-    let tag = tag.trim().trim_matches('"');
-    if let Some(list) = tag.strip_prefix("Devices: ") {
-        return Some(list.split(", ").map(|d| match d { "Default output" => game, "Default input" => "Microphone", d => d }).collect::<Vec<_>>().join(" + "));
-    }
-    if tag.starts_with("All applications except: ") {
-        return Some(game.into());
-    }
-    if let Some(list) = tag.strip_prefix("Applications: ") {
-        return Some(list.split(", ").map(app_label).collect::<Vec<_>>().join(" + "));
-    }
-    // Discord clips: "<user id>:voice" and so on.
-    if let Some((_, kind)) = tag.split_once(':').filter(|(id, _)| !id.is_empty() && id.chars().all(|c| c.is_ascii_digit())) {
-        return Some(match kind { "all" => format!("{game} + Discord"), "voice" => "Discord".into(), "application" => game.into(), k => k.into() });
-    }
-    let low = tag.to_lowercase();
-    if tag.is_empty() || low.contains("handle") || low.contains("media") || low == "simple_aac" || low == "stereo" {
-        return None;
-    }
-    // SteelSeries Sonar channels.
-    Some(match tag { "Game" => game, "Mic" => "Microphone", "Chat" => "Discord", t => t }.into())
 }
 
 /// Apps whose sound is playing right now (PipeWire output streams that are running), named for people.
@@ -208,12 +135,7 @@ fn unit_text(r: &Recorder) -> String {
         token = token.display(),
         fps = r.fps,
         // Constant bitrate keeps the in-memory replay buffer a predictable size (GSR's advice for replay).
-        kbps = match r.quality.as_str() {
-            "medium" => 8000,
-            "high" => 15000,
-            "ultra" => 40000,
-            _ => 25000,
-        },
+        kbps = r.kbps(),
         secs = r.seconds,
         audio = audio,
         sock = socket_path().display(),
@@ -289,34 +211,6 @@ fn request(name: &str, data: serde_json::Value) -> Result<String, String> {
     if v["result"] == "ok" { Ok(text) } else { Err(text) }
 }
 
-/// Move a freshly saved file to `<clips dir>/<game>/<kind>_<date>.mp4` (or the clips dir root).
-fn file_clip(r: &Recorder, saved: &str, kind: &str) -> (PathBuf, Option<String>) {
-    let game = running_game();
-    let dir = match &game {
-        Some(g) => r.dir.join(g.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], " ").trim()),
-        None => r.dir.clone(),
-    };
-    let _ = std::fs::create_dir_all(&dir);
-    let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
-    let mut dest = dir.join(format!("{kind}_{stamp}.mp4"));
-    let mut n = 2;
-    while dest.exists() {
-        dest = dir.join(format!("{kind}_{stamp}_{n}.mp4"));
-        n += 1;
-    }
-    let dest = match std::fs::rename(saved, &dest) {
-        Ok(()) => dest,
-        Err(_) => PathBuf::from(saved),
-    };
-    // Name each track after the apps it came from: the separated apps by name, the rest after what is playing.
-    let mut names: Vec<String> = audio_tracks(r).into_iter().map(|(_, name)| name).collect();
-    let apart: Vec<String> = r.apart.iter().map(|a| app_label(a)).collect();
-    let others: Vec<String> = playing_apps(game.as_deref()).into_iter().filter(|a| !apart.contains(a)).collect();
-    names[0] = if others.is_empty() { game.clone().unwrap_or_else(|| "Desktop".into()) } else { others.join(" + ") };
-    set_track_names(&dest, &names);
-    (dest, game)
-}
-
 fn notify(title: &str, body: &str) {
     if std::env::var_os("CLIPS_QUIET").is_some() {
         return eprintln!("notify: {title}: {body}");
@@ -354,27 +248,6 @@ fn notify(title: &str, body: &str) {
     let _ = call("CloseNotification", (id,).to_variant());
 }
 
-/// Tell an open Clips window to pick up the new file right away.
-fn refresh_app() {
-    use gtk::glib::variant::ToVariant;
-    let Ok(bus) = gtk::gio::bus_get_sync(gtk::gio::BusType::Session, gtk::gio::Cancellable::NONE) else { return };
-    let platform = std::collections::HashMap::<&str, gtk::glib::Variant>::new();
-    let args = ("rescan", Vec::<gtk::glib::Variant>::new(), platform).to_variant();
-    if let Err(e) = bus.call_sync(
-        Some(crate::APP_ID),
-        "/org/local/Clips",
-        "org.freedesktop.Application",
-        "ActivateAction",
-        Some(&args),
-        None,
-        gtk::gio::DBusCallFlags::NO_AUTO_START,
-        2000,
-        gtk::gio::Cancellable::NONE,
-    ) {
-        eprintln!("refresh: {e}");
-    }
-}
-
 fn sound(name: &str) {
     if std::env::var_os("CLIPS_QUIET").is_some() {
         return;
@@ -389,11 +262,10 @@ pub fn save_clip(r: &Recorder) -> i32 {
     sound("camera-shutter");
     match request("save-replay", serde_json::Value::Null) {
         Ok(path) => {
-            let (_, game) = file_clip(r, &path, "Clip");
+            let (_, game) = file_clip(r, Path::new(&path), "Clip", running_game());
             refresh_app();
             let what = game.unwrap_or_else(|| "Desktop".into());
-            let len = if r.seconds % 60 == 0 { format!("{} min", r.seconds / 60) } else { format!("{} s", r.seconds) };
-            notify("Clip saved", &format!("{what} · last {len}"));
+            notify("Clip saved", &format!("{what} · last {}", clip_length(r)));
             0
         }
         Err(e) => {
@@ -412,7 +284,7 @@ pub fn toggle_record(r: &Recorder) -> i32 {
         match request("stop-replay-recording", serde_json::Value::Null) {
             Ok(path) => {
                 sound("complete");
-                let (_, game) = file_clip(r, &path, "Recording");
+                let (_, game) = file_clip(r, Path::new(&path), "Recording", running_game());
                 refresh_app();
                 notify("Recording saved", &game.unwrap_or_else(|| "Desktop".into()));
                 return 0;
@@ -434,38 +306,6 @@ pub fn toggle_record(r: &Recorder) -> i32 {
             1
         }
     }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Which game is running (for naming clips)
-
-/// Windows helpers that run next to every Proton/Wine game and are never the game itself.
-const HELPER_EXES: &[&str] = &[
-    "explorer", "services", "winedevice", "plugplay", "svchost", "rpcss", "tabtip", "start", "steam", "conhost",
-    "wineboot", "winedbg", "xalia", "steamwebhelper", "epicgameslauncher", "epicwebhelper", "epiconlineservices",
-    "epiconlineserviceshost", "easyanticheat", "easyanticheat_eos", "easyanticheat_eos_setup", "crashreportclient",
-    "unrealcefsubprocess", "battle.net", "agent", "blizzard error", "uninstall", "setup", "redistributable",
-    "fortnitebootstrapper", "fortnitelauncher", "beservice", "vcredist_x64", "dxsetup", "wmplayer", "iexplore",
-    "rundll32", "cmd", "msiexec", "regsvr32", "winemenubuilder", "mscorsvw", "ngen",
-];
-
-/// Exe names that don't say the game's name.
-fn known_exe(stem: &str) -> Option<&'static str> {
-    Some(match stem {
-        "fortniteclient-win64-shipping" => "Fortnite",
-        "cs2" => "Counter-Strike 2",
-        "r5apex" | "r5apex_dx12" => "Apex Legends",
-        "valorant-win64-shipping" => "VALORANT",
-        "rocketleague" => "Rocket League",
-        "gta5" | "gta5_enhanced" => "Grand Theft Auto V",
-        "rdr2" => "Red Dead Redemption 2",
-        "eldenring" => "ELDEN RING",
-        "b1-win64-shipping" => "Black Myth Wukong",
-        "rustclient" => "Rust",
-        "overwatch" => "Overwatch 2",
-        "robloxplayerbeta" => "Roblox",
-        _ => return None,
-    })
 }
 
 fn steam_app_name(appid: &str) -> Option<String> {
@@ -546,60 +386,16 @@ fn game_from_process(exe: &str, args: &[String], environ: impl Fn() -> String) -
     }
     // Wine / Proton games: the Windows exe is in the command line.
     let exe_path = args.iter().find(|w| w.to_lowercase().ends_with(".exe"))?;
-    let lp = exe_path.to_lowercase().replace('\\', "/");
-    if lp.contains("/windows/") || lp.contains("system32") || lp.contains("/steam.exe") || lp.contains("/epic games/launcher") || lp.contains("common files") {
-        return None;
-    }
-    let stem = lp.rsplit('/').next()?.trim_end_matches(".exe").to_string();
-    if HELPER_EXES.contains(&stem.as_str()) || stem.contains("crash") || stem.contains("anticheat") || stem.contains("launcher") {
-        return None;
-    }
-    if let Some(name) = known_exe(&stem) {
-        return Some(name.into());
-    }
-    let env = environ();
-    if let Some(id) = env.split_whitespace().find_map(|v| v.strip_prefix("SteamAppId=")).filter(|id| *id != "0") {
-        if let Some(name) = steam_app_name(id) {
-            return Some(name);
-        }
-    }
-    // steamapps/common/<Game>/... names the game exactly.
-    if let Some(i) = lp.find("steamapps/common/") {
-        let rest = &exe_path.replace('\\', "/")[i + "steamapps/common/".len()..];
-        if let Some(dir) = rest.split('/').next().filter(|d| !d.is_empty()) {
-            return Some(dir.to_string());
-        }
-    }
-    let raw = exe_path.replace('\\', "/");
-    let stem = raw.rsplit('/').next()?.trim_end_matches(".exe").trim_end_matches(".EXE");
-    let clean = stem.trim_end_matches("-Win64-Shipping").trim_end_matches("-Shipping").trim_end_matches("_x64").trim_end_matches("x64");
-    (!clean.is_empty()).then(|| clean.to_string())
+    game_from_exe_path(exe_path, || {
+        let env = environ();
+        let id = env.split_whitespace().find_map(|v| v.strip_prefix("SteamAppId=")).filter(|id| *id != "0")?;
+        steam_app_name(id)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn track_labels() {
-        let l = |t| track_label(t, "osu!");
-        assert_eq!(l("Devices: Default output").as_deref(), Some("osu!"));
-        assert_eq!(track_label("Devices: Default output", "").as_deref(), Some("Desktop"));
-        assert_eq!(l("Devices: Default input").as_deref(), Some("Microphone"));
-        assert_eq!(l("\"Devices: Default output, Default input\"").as_deref(), Some("osu! + Microphone"));
-        assert_eq!(l("Applications: WEBRTC VoiceEngine").as_deref(), Some("Discord"));
-        assert_eq!(l("Applications: PipeWire ALSA [osu!], Firefox").as_deref(), Some("osu! + Firefox"));
-        assert_eq!(l("All applications except: WEBRTC VoiceEngine").as_deref(), Some("osu!"));
-        assert_eq!(l("441581874440306698:voice").as_deref(), Some("Discord"));
-        assert_eq!(l("441581874440306698:application").as_deref(), Some("osu!"));
-        assert_eq!(l("0:all").as_deref(), Some("osu! + Discord"));
-        assert_eq!(l("Mic").as_deref(), Some("Microphone"));
-        assert_eq!(l("Chat").as_deref(), Some("Discord"));
-        assert_eq!(l("Game").as_deref(), Some("osu!"));
-        for generic in ["SoundHandler", "SoundHandle", "Core Media Audio", "ISO Media file produced by Google Inc.", "Bento4 Sound Handler", "OBS Audio Handler", "simple_aac", ""] {
-            assert_eq!(l(generic), None, "{generic}");
-        }
-    }
 
     fn g(exe: &str, args: &[&str]) -> Option<String> {
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();

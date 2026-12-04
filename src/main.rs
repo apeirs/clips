@@ -1,7 +1,11 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod clip;
 mod editor;
 mod export;
 mod library;
+mod media;
+mod platform;
 mod recorder;
 mod thumb;
 mod window;
@@ -76,10 +80,19 @@ gridview.clip-grid > child:hover .thumb {
 "#;
 
 fn main() -> glib::ExitCode {
-    // Shortcut commands from GNOME: no window, just talk to the recorder and exit.
+    // Windows: a GUI program has no console; print to the one it was started from, if any.
+    #[cfg(windows)]
+    if std::env::args().len() > 1 {
+        unsafe {
+            let _ = windows::Win32::System::Console::AttachConsole(windows::Win32::System::Console::ATTACH_PARENT_PROCESS);
+        }
+    }
+    // Shortcut commands (GNOME shortcuts, scripts): no window, just talk to the recorder and exit.
     match std::env::args().nth(1).as_deref() {
         Some("--save") => return glib::ExitCode::from(recorder::save_clip(&library::Store::load().recorder) as u8),
         Some("--record") => return glib::ExitCode::from(recorder::toggle_record(&library::Store::load().recorder) as u8),
+        #[cfg(windows)]
+        Some("--recorder") => return glib::ExitCode::from(recorder::run_recorder() as u8),
         Some("--game") => {
             println!("{}", recorder::running_game().unwrap_or_else(|| "(none)".into()));
             return glib::ExitCode::SUCCESS;

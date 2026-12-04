@@ -311,7 +311,7 @@ pub fn build(app: &adw::Application) {
     p_menu.append(Some("Set Game…"), Some("win.set-game"));
     p_menu.append(Some("Open With Default Player"), Some("win.open-external"));
     p_menu.append(Some("Hide / Unhide"), Some("win.hide"));
-    p_menu.append(Some("Move to Trash…"), Some("win.trash"));
+    p_menu.append(Some(if cfg!(windows) { "Move to Recycle Bin…" } else { "Move to Trash…" }), Some("win.trash"));
     let p_header = adw::HeaderBar::new();
     p_header.pack_start(&btn("media-skip-backward-symbolic", "Previous Clip (Ctrl+←)", "win.prev"));
     p_header.pack_start(&btn("media-skip-forward-symbolic", "Next Clip (Ctrl+→)", "win.next"));
@@ -476,7 +476,7 @@ pub fn build(app: &adw::Application) {
     let u = ui.clone();
     nav.connect_popped(move |_, page| {
         if page == &u.player.page {
-            u.player.video.set_file(None::<&gio::File>);
+            crate::media::set_file(&u.player.video, None);
             u.state.borrow_mut().current = None;
         }
     });
@@ -863,7 +863,7 @@ impl Ui {
 
     fn open(&self, c: &ClipObject) {
         self.state.borrow_mut().current = Some(c.clone());
-        self.player.video.set_file(Some(&gio::File::for_path(c.path())));
+        crate::media::set_file(&self.player.video, Some(Path::new(&c.path())));
         self.player.page.set_title(&c.title());
         self.refresh_player();
         if self.nav.visible_page().as_ref() != Some(&self.player.page) {
@@ -979,13 +979,14 @@ impl Ui {
     fn trash(self: &Rc<Self>) {
         let Some(c) = self.current() else { return };
         let name = Path::new(&c.path()).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let dialog = adw::AlertDialog::new(Some("Move to Trash?"), Some(&format!("“{name}” will be moved to the Trash. You can restore it from there.")));
-        dialog.add_responses(&[("cancel", "Cancel"), ("trash", "Move to Trash")]);
+        let bin = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
+        let dialog = adw::AlertDialog::new(Some(&format!("Move to {bin}?")), Some(&format!("“{name}” will be moved to the {bin}. You can restore it from there.")));
+        dialog.add_responses(&[("cancel", "Cancel"), ("trash", &format!("Move to {bin}"))]);
         dialog.set_response_appearance("trash", adw::ResponseAppearance::Destructive);
         dialog.set_close_response("cancel");
         let u = self.clone();
         dialog.connect_response(Some("trash"), move |_, _| {
-            u.player.video.set_file(None::<&gio::File>);
+            crate::media::set_file(&u.player.video, None);
             match gio::File::for_path(c.path()).trash(gio::Cancellable::NONE) {
                 Ok(()) => {
                     {
@@ -1000,9 +1001,9 @@ impl Ui {
                     u.nav.pop_to_tag("library");
                     u.rebuild_sidebar();
                     u.update_header();
-                    u.toast("Moved to Trash");
+                    u.toast(if cfg!(windows) { "Moved to Recycle Bin" } else { "Moved to Trash" });
                 }
-                Err(e) => u.toast(&format!("Could not move to Trash: {}", e.message())),
+                Err(e) => u.toast(&format!("Could not move to the {bin}: {}", e.message())),
             }
         });
         dialog.present(Some(&self.window));
@@ -1137,7 +1138,11 @@ impl Ui {
 
         let replay = adw::PreferencesGroup::builder()
             .title("Instant Replay")
-            .description("Clips keeps the last moments of your screen and sound in memory. Press the shortcut to save them as a clip, filed under the game you're playing. The first time, GNOME asks which screen to share: pick your monitor.")
+            .description(if cfg!(windows) {
+                "Clips keeps the last moments of your main screen and sound in memory. Press the shortcut to save them as a clip, filed under the game you're playing. Clips sits in the notification area while it records and starts when you sign in."
+            } else {
+                "Clips keeps the last moments of your screen and sound in memory. Press the shortcut to save them as a clip, filed under the game you're playing. The first time, GNOME asks which screen to share: pick your monitor."
+            })
             .build();
         let on = adw::SwitchRow::builder().title("Instant Replay").active(r.enabled).build();
         let u = self.clone();
@@ -1272,7 +1277,7 @@ impl Ui {
 
     /// Pick which apps get their own audio track, from the apps playing sound now plus the current choice.
     fn choose_apps(self: &Rc<Self>, done: impl Fn(Vec<String>) + 'static) {
-        // Listing apps starts GPU Screen Recorder once; keep the window responsive meanwhile.
+        // Listing apps can take a moment (Linux starts GPU Screen Recorder once); keep the window responsive meanwhile.
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
             let _ = tx.send_blocking(crate::recorder::audio_apps());
@@ -1294,7 +1299,11 @@ impl Ui {
         }
         let dialog = adw::AlertDialog::new(
             Some("Apps on Their Own Track"),
-            Some("Only apps that are playing sound right now are listed. Start the app (join a voice call for Discord), then open this again."),
+            Some(if cfg!(windows) {
+                "Apps that have sound open are listed. Start the app (join a voice call for Discord), then open this again."
+            } else {
+                "Only apps that are playing sound right now are listed. Start the app (join a voice call for Discord), then open this again."
+            }),
         );
         let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build();
         let mut checks = vec![];
@@ -1414,12 +1423,21 @@ impl Ui {
             }
             let u2 = u.clone();
             glib::timeout_add_seconds_local_once(std::env::var("CLIPS_SHOT_AFTER").ok().and_then(|v| v.parse().ok()).unwrap_or(3), move || {
+                if let Some(m) = u2.player.video.media_stream() {
+                    eprintln!("player: prepared={} playing={} at {:.2}s of {:.2}s error={:?}", m.is_prepared(), m.is_playing(), m.timestamp() as f64 / 1e6, m.duration() as f64 / 1e6, m.error().map(|e| e.to_string()));
+                }
+                // The window's content on its background (a WidgetPaintable of the window comes out empty while a
+                // video plays).
                 let w = &u2.window;
-                let paintable = gtk::WidgetPaintable::new(Some(w));
                 let snap = gtk::Snapshot::new();
-                paintable.snapshot(&snap, w.width() as f64, w.height() as f64);
+                snap.append_color(&gdk::RGBA::new(0.13, 0.13, 0.15, 1.0), &gtk::graphene::Rect::new(0.0, 0.0, w.width() as f32, w.height() as f32));
+                if let Some(child) = w.child() {
+                    w.snapshot_child(&child, &snap);
+                }
                 if let (Some(node), Some(renderer)) = (snap.to_node(), w.renderer()) {
-                    let _ = renderer.render_texture(&node, None).save_to_png(&shot);
+                    if let Err(e) = renderer.render_texture(&node, None).save_to_png(&shot) {
+                        eprintln!("screenshot: {e}");
+                    }
                 }
                 w.destroy();
             });

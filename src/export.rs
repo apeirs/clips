@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -464,13 +464,13 @@ pub fn command(s: &Settings, job: &Job, out: &Path, log: &Path) -> Vec<Vec<Strin
     let silent = Settings { audio_mode: 2, ..s.clone() };
     let (mut p1, _, _) = base(&silent);
     p1.extend(video_codec(s, job, 1, log));
-    p1.extend(["-an".into(), "-f".into(), "null".into(), "/dev/null".into()]);
+    p1.extend(["-an".into(), "-f".into(), "null".into(), crate::platform::NULL_FILE.into()]);
     vec![p1, a]
 }
 
 /// Probe a file for the editor: duration, frame size and rate, audio streams.
 pub fn probe(path: &Path) -> Option<Source> {
-    let out = Command::new("ffprobe")
+    let out = crate::platform::tool("ffprobe")
         .args(["-v", "error", "-show_entries", "stream=codec_type,width,height,avg_frame_rate,id:stream_tags=title,handler_name:format=duration", "-of", "json"])
         .arg(path)
         .output()
@@ -504,7 +504,7 @@ pub fn probe(path: &Path) -> Option<Source> {
 pub fn gpu_available() -> bool {
     static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OK.get_or_init(|| {
-        Command::new("ffmpeg")
+        crate::platform::tool("ffmpeg")
             .args(["-hide_banner", "-v", "error", "-f", "lavfi", "-i", "color=black:s=256x256:r=30", "-t", "0.2", "-c:v", "h264_nvenc", "-f", "null", "-"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -585,7 +585,7 @@ fn run(passes: Vec<Vec<String>>, total: f64, child: Arc<Mutex<Option<Child>>>, t
     std::thread::spawn(move || {
         let n = passes.len() as f64;
         for (i, args) in passes.iter().enumerate() {
-            let spawned = Command::new("nice").arg("-n").arg("10").arg("ffmpeg").args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+            let spawned = crate::platform::tool_low("ffmpeg").args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
             let mut c = match spawned {
                 Ok(c) => c,
                 Err(e) => {
@@ -727,7 +727,7 @@ pub fn dialog(parent: &impl IsA<gtk::Widget>, job: Job, name: String, settings: 
     // Save
     let save_group = adw::PreferencesGroup::builder().title("Save").build();
     let name_row = adw::EntryRow::builder().title("File Name").text(&name).build();
-    let dir = s0.dir.clone().unwrap_or_else(|| glib::home_dir().join("Videos").join("Clips").join("Exports"));
+    let dir = s0.dir.clone().unwrap_or_else(|| crate::platform::videos_dir().join("Clips").join("Exports"));
     let dir = Rc::new(RefCell::new(dir));
     let dir_row = adw::ActionRow::builder().title("Folder").subtitle(dir.borrow().display().to_string()).build();
     let change = gtk::Button::builder().label("Change…").valign(gtk::Align::Center).build();
@@ -1037,6 +1037,7 @@ mod tests {
 #[cfg(test)]
 mod ffmpeg_tests {
     use super::*;
+    use std::process::Command;
 
     fn make(path: &Path, tracks: &[u32], secs: u32) {
         let mut c = Command::new("ffmpeg");

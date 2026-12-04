@@ -4,9 +4,7 @@
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::UNIX_EPOCH;
@@ -60,8 +58,6 @@ pub struct Store {
     pub version: u32,
 }
 
-/// Folders (under home) added on first run if they exist; more can be added in the app.
-const CLIP_FOLDERS: &[&str] = &["Videos"];
 const VERSION: u32 = 2;
 
 pub fn data_dir() -> PathBuf {
@@ -77,7 +73,7 @@ pub fn art_dir() -> PathBuf {
 }
 
 fn thumb_dir() -> PathBuf {
-    gtk::glib::user_cache_dir().join("clips").join("thumbs")
+    crate::platform::cache_dir().join("thumbs")
 }
 
 impl Store {
@@ -88,8 +84,8 @@ impl Store {
             .unwrap_or_default();
         // First run (or a file from before versioning): start from the default folders.
         if store.version < VERSION {
-            let home = gtk::glib::home_dir();
-            for f in CLIP_FOLDERS.iter().map(|p| home.join(p)).filter(|p| p.is_dir()) {
+            // The Videos folder, if there is one; more can be added in the app.
+            for f in [crate::platform::videos_dir()].into_iter().filter(|p| p.is_dir()) {
                 if !store.folders.contains(&f) {
                     store.folders.push(f);
                 }
@@ -148,7 +144,7 @@ fn walk(dir: &Path, seen: &mut HashSet<(u64, u64)>, out: &mut Vec<(PathBuf, std:
             }
             let Ok(md) = std::fs::metadata(&path) else { continue };
             // Hardlinks / the same folder added twice show up once.
-            if md.is_file() && seen.insert((md.dev(), md.ino())) {
+            if md.is_file() && seen.insert(crate::platform::file_id(&path, &md)) {
                 out.push((path, md));
             }
         }
@@ -156,7 +152,7 @@ fn walk(dir: &Path, seen: &mut HashSet<(u64, u64)>, out: &mut Vec<(PathBuf, std:
 }
 
 fn probe(path: &Path) -> Option<(f64, u32, u32)> {
-    let out = Command::new("ffprobe")
+    let out = crate::platform::tool("ffprobe")
         .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height:format=duration", "-of", "json"])
         .arg(path)
         .output()
@@ -171,7 +167,7 @@ fn make_thumb(path: &str, meta: &Meta) -> bool {
     let out = thumb_path(path, meta);
     let at = if meta.duration > 2.0 { meta.duration * 0.3 } else { 0.0 };
     let tmp = out.with_extension("tmp.jpg");
-    let ok = Command::new("ffmpeg")
+    let ok = crate::platform::tool("ffmpeg")
         .args(["-nostdin", "-v", "error", "-y", "-ss", &format!("{at:.2}"), "-i", path])
         .args(["-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "4", "-f", "image2"])
         .arg(&tmp)

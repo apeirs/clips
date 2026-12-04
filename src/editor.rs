@@ -113,7 +113,7 @@ fn rounded(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
 fn strip_path(src: &Path) -> PathBuf {
     let meta = std::fs::metadata(src).ok();
     let key = format!("{}\0{}\0{:?}\0{STRIP_TILES}", src.display(), meta.as_ref().map_or(0, |m| m.len()), meta.and_then(|m| m.modified().ok()));
-    gtk::glib::user_cache_dir().join("clips").join("strips").join(format!("{:016x}.png", crate::library::fnv(&key)))
+    crate::platform::cache_dir().join("strips").join(format!("{:016x}.png", crate::library::fnv(&key)))
 }
 
 fn make_strip(src: &Path, duration: f64) -> Option<PathBuf> {
@@ -124,8 +124,8 @@ fn make_strip(src: &Path, duration: f64) -> Option<PathBuf> {
     std::fs::create_dir_all(out.parent()?).ok()?;
     const N: u32 = STRIP_TILES;
     let tmp = out.with_extension("tmp.png");
-    let ok = std::process::Command::new("nice")
-        .args(["-n", "10", "ffmpeg", "-nostdin", "-v", "error", "-y"])
+    let ok = crate::platform::tool_low("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-y"])
         // Long clips: decode keyframes only (fast). Short ones have too few keyframes to fill the strip.
         .args(if duration > 60.0 { &["-skip_frame", "nokey"][..] } else { &[][..] })
         .arg("-i")
