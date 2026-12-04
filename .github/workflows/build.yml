@@ -88,8 +88,8 @@ jobs:
       - name: End-to-end test on the runner's desktop
         shell: pwsh
         run: |
-          $audio = if ('${{ steps.sound.outcome }}' -eq 'success') { @('-Audio') } else { @() }
-          pwsh windows/smoke.ps1 -Bundle dist\Clips-${{ matrix.arch }} -Out smoke -Installer dist\Clips-0.1.0-windows-${{ matrix.arch }}-setup.exe @audio
+          $audio = '${{ steps.sound.outcome }}' -eq 'success'
+          ./windows/smoke.ps1 -Bundle dist\Clips-${{ matrix.arch }} -Out smoke -Installer dist\Clips-0.1.0-windows-${{ matrix.arch }}-setup.exe -Audio:$audio
 
       - uses: actions/upload-artifact@v4
         if: always()
