@@ -1,5 +1,6 @@
-//! A GtkMediaStream on GStreamer for the player page. GTK on Linux brings its own; GTK for Windows
-//! has none, so there gtk::Video plays through this. `CLIPS_GST_PLAYER=1` uses it on Linux too.
+//! A GtkMediaStream on GStreamer for the player page. GTK for Windows has no media backend, and GTK's
+//! own on Linux plays only the first audio track, so the player uses this everywhere: it mixes every
+//! track (game, voice chat, microphone). `CLIPS_GTK_PLAYER=1` uses GTK's own on Linux.
 
 use gst::prelude::*;
 use gstreamer as gst;
@@ -9,7 +10,7 @@ use gtk::{gdk, glib, graphene, prelude::*};
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 mod imp {
     use super::*;
@@ -17,7 +18,8 @@ mod imp {
     #[derive(Default)]
     pub struct GstStream {
         pub pipeline: RefCell<Option<gst::Pipeline>>,
-        pub volume: RefCell<Option<gst::Element>>,
+        /// Mute and volume from GTK's controls, for the mixer's output once there is sound.
+        pub audio: Arc<Mutex<(bool, f64)>>,
         pub has_audio: Arc<AtomicBool>,
         pub has_video: Arc<AtomicBool>,
         pub texture: RefCell<Option<gdk::Texture>>,
@@ -74,7 +76,8 @@ mod imp {
         }
 
         fn update_audio(&self, muted: bool, volume: f64) {
-            if let Some(v) = self.volume.borrow().as_ref() {
+            *self.audio.lock().unwrap() = (muted, volume.powi(3));
+            if let Some(v) = self.pipeline.borrow().as_ref().and_then(|p| p.by_name("vol")) {
                 v.set_property("mute", muted);
                 v.set_property("volume", volume.powi(3));
             }
@@ -176,43 +179,83 @@ fn send(tx: &async_channel::Sender<Frame>, sample: &gst::Sample) {
     let _ = tx.force_send(frame);
 }
 
+/// What every track is turned into before mixing.
+pub fn mix_caps() -> gst::Caps {
+    gst::Caps::builder("audio/x-raw").field("format", "F32LE").field("layout", "interleaved").field("rate", 48000i32).field("channels", 2i32).build()
+}
+
+/// A new input on the audio mixer, made with the mixer and the output on the first audio track
+/// (a mixer without inputs would hold the pipeline back from starting).
+fn audio_input(p: &gst::Pipeline, state: &Mutex<(bool, f64)>) -> Option<gst::Pad> {
+    let make = |f: &str| gst::ElementFactory::make(f).build().ok();
+    let mixer = match p.by_name("mix") {
+        Some(m) => m,
+        None => {
+            let (muted, volume) = *state.lock().unwrap();
+            // Headless tests must not play sound on the owner's speakers.
+            let out = if std::env::var_os("CLIPS_SILENT").is_some() { gst::ElementFactory::make("fakesink").property("sync", true).build().ok()? } else { make("autoaudiosink")? };
+            let m = gst::ElementFactory::make("audiomixer").name("mix").build().ok()?;
+            let vol = gst::ElementFactory::make("volume").name("vol").property("mute", muted).property("volume", volume).build().ok()?;
+            let chain = [m.clone(), make("audioconvert")?, make("audioresample")?, vol, out];
+            p.add_many(&chain).ok()?;
+            gst::Element::link_many(&chain).ok()?;
+            for e in chain.iter().rev() {
+                let _ = e.sync_state_with_parent();
+            }
+            m
+        }
+    };
+    // One fixed format for every input: tracks differ (a mono microphone next to stereo sound), and the
+    // mixer takes the first format it sees, so another arriving at the same moment fails to link.
+    let caps = gst::ElementFactory::make("capsfilter").property("caps", mix_caps()).build().ok()?;
+    let chain = [make("queue")?, make("audioconvert")?, make("audioresample")?, caps];
+    p.add_many(&chain).ok()?;
+    gst::Element::link_many(&chain).ok()?;
+    chain[3].link(&mixer).ok()?;
+    for e in chain.iter().rev() {
+        let _ = e.sync_state_with_parent();
+    }
+    chain[0].static_pad("sink")
+}
+
 impl GstStream {
     pub fn new(path: &Path) -> GstStream {
         let obj: GstStream = glib::Object::new();
         let imp = obj.imp();
+        *imp.audio.lock().unwrap() = (false, 1.0);
         let (tx, rx) = async_channel::bounded::<Frame>(1);
         let pipeline = gst::Pipeline::new();
         let parts = (|| {
             let dec = gst::ElementFactory::make("uridecodebin").property("uri", gtk::gio::File::for_path(path).uri().as_str()).build().ok()?;
             let video = video_sink(tx)?;
-            let audio: Vec<gst::Element> = ["queue", "audioconvert", "audioresample", "volume", "autoaudiosink"].iter().map(|f| gst::ElementFactory::make(f).build().ok()).collect::<Option<_>>()?;
             pipeline.add_many([&dec, &video]).ok()?;
-            pipeline.add_many(&audio).ok()?;
-            gst::Element::link_many(&audio).ok()?;
-            Some((dec, video, audio))
+            Some((dec, video))
         })();
-        let Some((dec, video, audio)) = parts else {
+        let Some((dec, video)) = parts else {
             obj.set_error(glib::Error::new(gtk::gio::IOErrorEnum::NotSupported, "GStreamer plugins are missing"));
             return obj;
         };
-        imp.volume.replace(Some(audio[3].clone()));
-        // The picture and the first audio track (like GTK's own player); other tracks go nowhere.
-        let (vpad, apad) = (video.static_pad("sink").unwrap(), audio[0].static_pad("sink").unwrap());
-        let (has_audio, has_video) = (imp.has_audio.clone(), imp.has_video.clone());
+        // The picture, and every audio track mixed: game, voice chat and microphone are often separate
+        // tracks, and a player that plays only the first leaves out the other people in a call.
+        let vpad = video.static_pad("sink").unwrap();
+        let (has_audio, has_video, audio_state) = (imp.has_audio.clone(), imp.has_video.clone(), imp.audio.clone());
         let pipe = pipeline.downgrade();
         dec.connect_pad_added(move |_, pad| {
+            let Some(p) = pipe.upgrade() else { return };
             let kind = pad.current_caps().or_else(|| Some(pad.query_caps(None))).and_then(|c| c.structure(0).map(|s| s.name().to_string())).unwrap_or_default();
             let target = if kind.starts_with("video/") && !vpad.is_linked() {
                 has_video.store(true, Ordering::Relaxed);
                 Some(vpad.clone())
-            } else if kind.starts_with("audio/") && !apad.is_linked() {
-                has_audio.store(true, Ordering::Relaxed);
-                Some(apad.clone())
+            } else if kind.starts_with("audio/") {
+                let t = audio_input(&p, &audio_state);
+                if t.is_some() {
+                    has_audio.store(true, Ordering::Relaxed);
+                }
+                t
             } else {
                 None
             };
             let target = target.or_else(|| {
-                let p = pipe.upgrade()?;
                 let sink = gst::ElementFactory::make("fakesink").property("sync", true).build().ok()?;
                 p.add(&sink).ok()?;
                 let _ = sink.sync_state_with_parent();
@@ -302,7 +345,7 @@ impl GstStream {
 
 /// Show `path` in the player (or nothing).
 pub fn set_file(video: &gtk::Video, path: Option<&Path>) {
-    let own = cfg!(windows) || std::env::var_os("CLIPS_GST_PLAYER").is_some();
+    let own = cfg!(windows) || std::env::var_os("CLIPS_GTK_PLAYER").is_none();
     if !own {
         video.set_file(path.map(gtk::gio::File::for_path).as_ref());
         return;
@@ -313,5 +356,73 @@ pub fn set_file(video: &gtk::Video, path: Option<&Path>) {
     match path {
         Some(p) => video.set_media_stream(Some(&GstStream::new(p))),
         None => video.set_media_stream(None::<&gtk::MediaStream>),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A clip whose call is on the second track and whose first track is silent must play the call.
+    #[test]
+    #[ignore = "needs ffmpeg"]
+    fn plays_every_audio_track() {
+        gst::init().unwrap();
+        std::env::set_var("CLIPS_SILENT", "1");
+        let f = std::env::temp_dir().join("clips-player-tracks.mp4");
+        let ok = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=2"])
+            .args(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono"])
+            .args(["-map", "0:v", "-map", "1:a", "-map", "2:a", "-map", "3:a", "-t", "2", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac"])
+            .arg(&f)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let p = gst::Pipeline::new();
+        let dec = gst::ElementFactory::make("uridecodebin").property("uri", gtk::gio::File::for_path(&f).uri().as_str()).build().unwrap();
+        p.add(&dec).unwrap();
+        let state = Arc::new(Mutex::new((false, 1.0)));
+        let (pw, st) = (p.downgrade(), state.clone());
+        dec.connect_pad_added(move |_, pad| {
+            let p = pw.upgrade().unwrap();
+            let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
+            let target = if caps.structure(0).unwrap().name().starts_with("audio/") {
+                audio_input(&p, &st)
+            } else {
+                let s = gst::ElementFactory::make("fakesink").build().unwrap();
+                p.add(&s).unwrap();
+                s.sync_state_with_parent().unwrap();
+                s.static_pad("sink")
+            };
+            pad.link(&target.unwrap()).unwrap();
+        });
+        // Loudest sample leaving the player's volume, as a fraction of full scale.
+        let peak = Arc::new(Mutex::new(0f64));
+        p.set_state(gst::State::Paused).unwrap();
+        let _ = p.state(gst::ClockTime::from_seconds(10));
+        let vol = p.by_name("vol").expect("an audio output");
+        let pk = peak.clone();
+        vol.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+            let format = pad.current_caps().and_then(|c| c.structure(0).and_then(|s| s.get::<String>("format").ok())).unwrap_or_default();
+            if let Some(buf) = info.buffer() {
+                let map = buf.map_readable().unwrap();
+                let m = match format.as_str() {
+                    "F32LE" => map.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap()).abs() as f64).fold(0.0, f64::max),
+                    "S16LE" => map.chunks_exact(2).map(|b| (i16::from_le_bytes(b.try_into().unwrap()) as f64 / 32768.0).abs()).fold(0.0, f64::max),
+                    other => panic!("unexpected format {other}"),
+                };
+                let mut p = pk.lock().unwrap();
+                *p = p.max(m);
+            }
+            gst::PadProbeReturn::Ok
+        });
+        p.set_state(gst::State::Playing).unwrap();
+        let msg = p.bus().unwrap().timed_pop_filtered(gst::ClockTime::from_seconds(15), &[gst::MessageType::Eos, gst::MessageType::Error]);
+        p.set_state(gst::State::Null).unwrap();
+        assert!(matches!(msg.as_ref().map(|m| m.view()), Some(gst::MessageView::Eos(_))), "{msg:?}");
+        let peak = *peak.lock().unwrap();
+        println!("peak {peak:.3}");
+        assert!(peak > 0.06, "the second track's tone is missing (peak {peak})");
     }
 }

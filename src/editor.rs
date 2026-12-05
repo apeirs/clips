@@ -594,6 +594,9 @@ impl Editor {
             let (vol, muted) = mix.lock().unwrap().get(idx).copied().unwrap_or((1.0, false));
             let elems: Option<Vec<gst::Element>> = ["queue", "audioconvert", "audioresample"].iter().map(|f| gst::ElementFactory::make(f).build().ok()).collect();
             let Some(mut elems) = elems else { return };
+            // Same format for every track, so two tracks starting at once both link to the mixer.
+            let Ok(caps) = gst::ElementFactory::make("capsfilter").property("caps", crate::media::mix_caps()).build() else { return };
+            elems.push(caps);
             let Ok(v) = gst::ElementFactory::make("volume").name(format!("vol{idx}")).property("volume", vol).property("mute", muted).build() else { return };
             elems.push(v);
             if pipeline.add_many(&elems).is_err() || gst::Element::link_many(&elems).is_err() || elems.last().unwrap().link(&mixer).is_err() {

@@ -96,7 +96,7 @@ On immutable systems without GTK headers, build in a toolbox/distrobox with `gtk
 Start `weston --backend=headless --socket=wl-clips`, then run with `WAYLAND_DISPLAY=wl-clips CLIPS_SHOT=out.png`
 (on Windows just `CLIPS_SHOT`) and optionally `CLIPS_SECTION=<game>`, `CLIPS_OPEN=<n>`, `CLIPS_EDIT=1`, `CLIPS_EXPORT=1`, `CLIPS_EDIT_FILE=<path>`,
 `CLIPS_SETTINGS=1`, `CLIPS_SILENT=1` (no sound), `CLIPS_DELAY` / `CLIPS_SHOT_AFTER` (seconds).
-`CLIPS_GST_PLAYER=1` uses the Windows player on Linux; `CLIPS_TEST_SCREEN=1` records a test picture instead of
+`CLIPS_GTK_PLAYER=1` uses GTK's own player on Linux (it plays only the first audio track); `CLIPS_TEST_SCREEN=1` records a test picture instead of
 the screen (Windows recorder on a locked or headless machine). For mouse tests, run under `Xvfb` with `GDK_BACKEND=x11` and drive it with `xdotool` (input is handled about
 7 s after launch).
 
