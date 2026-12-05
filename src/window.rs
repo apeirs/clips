@@ -1498,15 +1498,20 @@ impl Ui {
                 return glib::Propagation::Proceed;
             }
             // With Alt or AltGr held, some layouts turn a key into another character (Alt+D is "ð" on
-            // US International). A global shortcut is about the key, so use the key's plain character.
-            let plain = ctl
+            // US International). A global shortcut is about the key, so use the key's plain character:
+            // the active layout's first, then other layouts' (a Cyrillic layout has no Latin letters).
+            let mut plain: Vec<_> = ctl
                 .widget()
-                .map(|w| w.display())
-                .and_then(|disp| disp.map_keycode(code))
-                .and_then(|keys| keys.into_iter().filter(|(k, _)| k.level() == 0).min_by_key(|(k, _)| k.group()).map(|(_, v)| v));
-            let accel = [plain, Some(key)]
+                .and_then(|w| w.display().map_keycode(code))
+                .unwrap_or_default()
                 .into_iter()
-                .flatten()
+                .filter(|(k, _)| k.level() == 0)
+                .collect();
+            plain.sort_by_key(|(k, _)| (k.group() as u32 != ctl.group(), k.group()));
+            let accel = plain
+                .into_iter()
+                .map(|(_, v)| v)
+                .chain([key])
                 .map(|k| gtk::accelerator_name(k.to_lower(), mods).to_string())
                 .find(|a| crate::recorder::shortcut_ok(a));
             match accel {
