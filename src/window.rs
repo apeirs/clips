@@ -352,10 +352,19 @@ pub fn build(app: &adw::Application) {
         ("t", "win.edit"),
         ("f", "win.fullscreen"),
         ("F11", "win.fullscreen"),
+        ("Left", "win.seek-back"),
+        ("Right", "win.seek-forward"),
     ] {
         keys.add_shortcut(gtk::Shortcut::new(gtk::ShortcutTrigger::parse_string(trigger), Some(gtk::NamedAction::new(action))));
     }
     p_page.add_controller(keys);
+    // Space plays/pauses even when a button (like Edit & Export after coming back) has focus.
+    let play_keys = gtk::ShortcutController::new();
+    play_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    for trigger in ["space", "k"] {
+        play_keys.add_shortcut(gtk::Shortcut::new(gtk::ShortcutTrigger::parse_string(trigger), Some(gtk::NamedAction::new("win.play-pause"))));
+    }
+    p_page.add_controller(play_keys);
 
     let nav = adw::NavigationView::new();
     nav.add(&lib_page);

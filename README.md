@@ -34,8 +34,8 @@ ARM64), written in Rust.
 
 ## Keys
 
-Library: Ctrl+F search, Ctrl+R rescan, Ctrl+, folders. Player: Ctrl+←/→ or PgUp/PgDn previous/next clip,
-E edit, Delete trash, Esc back, F / F11 / double-click full screen (there: Space play/pause, ←/→ 5 s, Esc leave).
+Library: Ctrl+F search, Ctrl+R rescan, Ctrl+, folders. Player: Space or K play/pause, ←/→ 5 s, Ctrl+←/→ or PgUp/PgDn
+previous/next clip, E edit, Delete trash, Esc back, F / F11 / double-click full screen (Esc leaves).
 Editor: Space or K play/pause, S split at the playhead, Delete remove piece, Alt+←/→ move piece, ←/→ 1 s,
 J/L or Shift+←/→ 5 s, Home/End, Ctrl+Z / Ctrl+Shift+Z undo/redo, Ctrl+E export. Double-click a volume
 percentage to reset it to 100%.
