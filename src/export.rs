@@ -155,6 +155,8 @@ pub struct Settings {
     pub crf: u32,
     pub gpu: bool,
     pub dir: Option<PathBuf>,
+    /// Editor: height of the audio part under the timeline; None fits it.
+    pub panel_height: Option<i32>,
 }
 
 impl Default for Settings {
@@ -176,6 +178,7 @@ impl Default for Settings {
             crf: 21,
             gpu: false,
             dir: None,
+            panel_height: None,
         }
     }
 }

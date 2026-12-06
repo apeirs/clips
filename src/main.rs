@@ -63,7 +63,13 @@ gridview.clip-grid > child:hover .thumb {
 .drag-grip:hover { background: alpha(currentColor, 0.13); }
 
 .editor-preview { background: black; }
-.transport { padding: 10px 18px 4px 18px; }
+.transport { padding: 6px 18px 4px 18px; }
+.panel-handle { min-height: 12px; border-top: 1px solid alpha(currentColor, 0.08); }
+.panel-grip {
+    min-width: 40px; min-height: 4px; border-radius: 999px;
+    background: alpha(currentColor, 0.18); transition: background 150ms ease;
+}
+.panel-handle:hover .panel-grip { background: alpha(currentColor, 0.4); }
 .play-button { min-width: 40px; min-height: 40px; }
 .editor-time { font-weight: 600; font-size: 14px; margin-left: 6px; }
 .timeline { margin: 2px 4px 6px 4px; }

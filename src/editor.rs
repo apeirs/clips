@@ -59,7 +59,9 @@ enum Drag {
 pub struct Editor {
     pub page: adw::NavigationPage,
     title: adw::WindowTitle,
-    picture: gtk::Picture,
+    /// The video; full screen moves it out of `preview` and back.
+    pub picture: gtk::Picture,
+    pub preview: gtk::Box,
     timeline: gtk::DrawingArea,
     time_label: gtk::Label,
     play_btn: gtk::Button,
@@ -182,14 +184,68 @@ impl Editor {
         mixer_box.append(&mixer_empty);
         mixer_box.append(&mixer_hint);
 
-        let bottom = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        bottom.append(&transport);
-        bottom.append(&timeline);
-        bottom.append(&mixer_box);
+        // The audio part scrolls; drag the handle to give the video or the audio more room
+        // (double-click it to fit). The play row and timeline always stay.
+        let panel = gtk::ScrolledWindow::builder().child(&mixer_box).hscrollbar_policy(gtk::PolicyType::Never).propagate_natural_height(true).build();
+        let handle = gtk::Box::builder().css_classes(["panel-handle"]).tooltip_text("Drag to resize, double-click to fit").build();
+        handle.append(&gtk::Box::builder().css_classes(["panel-grip"]).halign(gtk::Align::Center).valign(gtk::Align::Center).hexpand(true).build());
+        handle.set_cursor_from_name(Some("row-resize"));
 
         let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
         body.append(&preview);
-        body.append(&bottom);
+        body.append(&handle);
+        body.append(&transport);
+        body.append(&timeline);
+        body.append(&panel);
+        // None fits the audio part; Some(h) fixes its height. Returns the height used.
+        let set_height = {
+            let (panel, preview, mixer_box) = (panel.clone(), preview.clone(), mixer_box.clone());
+            move |h: Option<i32>| {
+                panel.set_max_content_height(-1);
+                let Some(h) = h else {
+                    panel.set_visible(true);
+                    panel.set_min_content_height(-1);
+                    panel.set_propagate_natural_height(true);
+                    return None;
+                };
+                let full = mixer_box.measure(gtk::Orientation::Vertical, Some(panel.width()).filter(|&w| w > 0).unwrap_or(-1)).1;
+                // Keep some video in view.
+                let shown = if panel.is_visible() { panel.height() } else { 0 };
+                let room = if preview.height() > 0 { shown + preview.height() - 140 } else { full };
+                let h = h.min(full).min(room).max(0);
+                // A scroller can't get thinner than its scrollbar: below that, close the audio part.
+                let h = if h < 40 { 0 } else { h };
+                panel.set_visible(h > 0);
+                panel.set_propagate_natural_height(false);
+                panel.set_min_content_height(h);
+                panel.set_max_content_height(h);
+                Some(h)
+            }
+        };
+        let saved = settings.borrow().panel_height;
+        if saved.is_some() {
+            set_height(saved);
+        }
+        let drag = gtk::GestureDrag::new();
+        let start = Rc::new(Cell::new(0));
+        let (p, st) = (panel.clone(), start.clone());
+        drag.connect_drag_begin(move |_, _, _| st.set(if p.is_visible() { p.height() } else { 0 }));
+        let (sets, set) = (settings.clone(), set_height.clone());
+        drag.connect_drag_update(move |_, _, dy| {
+            sets.borrow_mut().panel_height = set(Some(start.get() - dy as i32));
+        });
+        let save = save_settings.clone();
+        drag.connect_drag_end(move |_, _, _| save());
+        handle.add_controller(drag);
+        let reset = gtk::GestureClick::new();
+        let (sets, save) = (settings.clone(), save_settings.clone());
+        reset.connect_pressed(move |_, n, _, _| {
+            if n == 2 {
+                sets.borrow_mut().panel_height = set_height(None);
+                save();
+            }
+        });
+        handle.add_controller(reset);
 
         let title = adw::WindowTitle::new("Edit", "");
         let header = adw::HeaderBar::new();
@@ -198,6 +254,7 @@ impl Editor {
         header.pack_start(&gtk::Button::builder().icon_name("edit-redo-symbolic").tooltip_text("Redo (Ctrl+Shift+Z)").action_name("ed.redo").build());
         let export_btn = gtk::Button::builder().label("Export…").tooltip_text("Export (Ctrl+E)").action_name("ed.export").css_classes(["suggested-action"]).build();
         header.pack_end(&export_btn);
+        header.pack_end(&gtk::Button::builder().icon_name("view-fullscreen-symbolic").tooltip_text("Full Screen (F)").action_name("win.fullscreen").build());
         let toasts = adw::ToastOverlay::new();
         toasts.set_child(Some(&body));
         let view = adw::ToolbarView::new();
@@ -210,6 +267,7 @@ impl Editor {
             page,
             title,
             picture: picture.clone(),
+            preview: preview.clone(),
             timeline: timeline.clone(),
             time_label,
             play_btn,
@@ -670,7 +728,17 @@ impl Editor {
         }
     }
 
-    fn toggle_play(self: &Rc<Self>) {
+    /// Skip `secs` from the playhead (full-screen arrow keys).
+    pub fn nudge(self: &Rc<Self>, secs: f64) {
+        self.seek(self.pos.get() + secs, gst::SeekFlags::ACCURATE);
+    }
+
+    /// Give the keyboard back to the editor (after full screen).
+    pub fn focus(&self) {
+        self.timeline.grab_focus();
+    }
+
+    pub fn toggle_play(self: &Rc<Self>) {
         if self.segs.borrow().is_empty() {
             return;
         }
@@ -1246,6 +1314,8 @@ impl Editor {
             ("Home", "ed.home"),
             ("End", "ed.end"),
             ("Escape", "navigation.pop"),
+            ("f", "win.fullscreen"),
+            ("F11", "win.fullscreen"),
         ] {
             keys.add_shortcut(gtk::Shortcut::new(gtk::ShortcutTrigger::parse_string(trigger), Some(gtk::NamedAction::new(action))));
         }

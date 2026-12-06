@@ -544,16 +544,19 @@ pub fn build(app: &adw::Application) {
             u.split.set_show_content(true);
         }
     });
-    // Double-click the video: full screen and back.
-    let dbl = gtk::GestureClick::new();
-    dbl.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let u = Rc::downgrade(&ui);
-    dbl.connect_pressed(move |_, n, _, _| {
-        if let (2, Some(u)) = (n, u.upgrade()) {
-            u.toggle_fullscreen();
-        }
-    });
-    video.add_controller(dbl);
+    // Double-click the video (player or editor): full screen and back.
+    for v in [video.clone().upcast::<gtk::Widget>(), ui.editor.picture.clone().upcast()] {
+        let dbl = gtk::GestureClick::new();
+        dbl.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let u = Rc::downgrade(&ui);
+        // On release: moving the video between press and release leaves the gesture stuck.
+        dbl.connect_released(move |_, n, _, _| {
+            if let (2, Some(u)) = (n, u.upgrade()) {
+                u.toggle_fullscreen();
+            }
+        });
+        v.add_controller(dbl);
+    }
     // Leaving full screen another way (the window manager) restores the page.
     let u = Rc::downgrade(&ui);
     window.connect_fullscreened_notify(move |w| {
@@ -563,6 +566,9 @@ pub fn build(app: &adw::Application) {
     });
     let u = ui.clone();
     nav.connect_popped(move |_, page| {
+        if page == &u.editor.page {
+            u.set_fullscreen(false);
+        }
         if page == &u.player.page {
             u.set_fullscreen(false);
             crate::media::set_file(&u.player.video, None);
@@ -678,7 +684,9 @@ impl Ui {
         simple("trash", |u| u.trash());
         simple("fullscreen", |u| u.toggle_fullscreen());
         simple("play-pause", |u| {
-            if let Some(m) = u.player.video.media_stream() {
+            if u.in_editor() {
+                u.editor.toggle_play();
+            } else if let Some(m) = u.player.video.media_stream() {
                 m.set_playing(!m.is_playing());
             }
         });
@@ -1007,37 +1015,58 @@ impl Ui {
     }
 
     fn is_fullscreen_video(&self) -> bool {
-        self.player.video.parent().as_ref() == Some(self.player.full.upcast_ref())
+        self.player.full.child().is_some()
+    }
+
+    fn in_editor(&self) -> bool {
+        self.nav.visible_page().as_ref() == Some(&self.editor.page)
     }
 
     fn toggle_fullscreen(&self) {
         self.set_fullscreen(!self.is_fullscreen_video());
     }
 
-    /// Show the playing clip on the whole screen, or back on its page.
+    /// Show the player's or the editor's video on the whole screen, or back on its page.
     fn set_fullscreen(&self, on: bool) {
-        let (p, v) = (&self.player, &self.player.video);
-        if on == self.is_fullscreen_video() || (on && self.nav.visible_page().as_ref() != Some(&p.page)) {
+        let (p, ed) = (&self.player, &self.editor);
+        if on == self.is_fullscreen_video() {
             return;
         }
         if on {
-            p.frame.remove(v);
-            p.full.set_child(Some(v));
+            let v: gtk::Widget = if self.nav.visible_page().as_ref() == Some(&p.page) {
+                p.frame.remove(&p.video);
+                p.video.clone().upcast()
+            } else if self.in_editor() {
+                ed.preview.remove(&ed.picture);
+                ed.picture.clone().upcast()
+            } else {
+                return;
+            };
+            p.full.set_child(Some(&v));
             p.screens.set_visible_child_name("full");
             self.window.fullscreen();
             p.full.grab_focus();
         } else {
+            let v = p.full.child();
             p.full.set_child(None::<&gtk::Widget>);
-            p.frame.prepend(v);
             p.screens.set_visible_child_name("main");
             if self.window.is_fullscreen() {
                 self.window.unfullscreen();
             }
-            v.grab_focus();
+            if v.as_ref() == Some(ed.picture.upcast_ref()) {
+                ed.preview.append(&ed.picture);
+                ed.focus();
+            } else {
+                p.frame.prepend(&p.video);
+                p.video.grab_focus();
+            }
         }
     }
 
     fn seek_by(&self, secs: f64) {
+        if self.in_editor() {
+            return self.editor.nudge(secs);
+        }
         if let Some(m) = self.player.video.media_stream().filter(|m| m.is_seekable()) {
             let from = if m.is_seeking() { self.seek_target.get() } else { m.timestamp() };
             let to = (from + (secs * 1e6) as i64).clamp(0, m.duration().max(0));
@@ -1047,6 +1076,9 @@ impl Ui {
     }
 
     fn step(&self, delta: i32) {
+        if self.nav.visible_page().as_ref() != Some(&self.player.page) {
+            return;
+        }
         let Some(c) = self.current() else { return };
         let n = self.sorted.n_items();
         let Some(i) = (0..n).find(|&i| self.sorted.item(i).as_ref() == Some(c.upcast_ref())) else { return };
