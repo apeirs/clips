@@ -81,6 +81,11 @@ struct State {
 struct Player {
     page: adw::NavigationPage,
     video: gtk::Video,
+    /// Where the video sits on the page; it moves to `full` for full screen.
+    frame: gtk::Box,
+    /// Main view or full-screen video.
+    screens: gtk::Stack,
+    full: gtk::Overlay,
     title: gtk::Label,
     meta: gtk::Label,
     favorite: gtk::Button,
@@ -108,6 +113,8 @@ pub struct Ui {
     replay_icon: gtk::Image,
     replay_label: gtk::Label,
     editor: Rc<Editor>,
+    /// Where the last arrow-key seek goes, so quick presses add up while it is under way.
+    seek_target: std::cell::Cell<i64>,
     /// A recorder restart waiting for the settings to settle.
     recorder_apply: RefCell<Option<glib::SourceId>>,
 }
@@ -289,6 +296,9 @@ pub fn build(app: &adw::Application) {
     // ---- player page
     let video = gtk::Video::builder().autoplay(true).vexpand(true).css_classes(["player-video"]).build();
     video.set_graphics_offload(gtk::GraphicsOffloadEnabled::Enabled);
+    // Focusable, so the player page's keys (Esc, F, Delete…) work once a clip opens: otherwise the
+    // focus stays on the grid card behind the page.
+    video.set_focusable(true);
     let p_title = gtk::Label::builder().xalign(0.0).css_classes(["player-title"]).ellipsize(pango::EllipsizeMode::End).build();
     let p_meta = gtk::Label::builder().xalign(0.0).css_classes(["player-meta"]).ellipsize(pango::EllipsizeMode::End).build();
     let info = gtk::Box::new(gtk::Orientation::Vertical, 3);
@@ -325,6 +335,7 @@ pub fn build(app: &adw::Application) {
     p_header.pack_end(&gtk::MenuButton::builder().icon_name("view-more-symbolic").menu_model(&p_menu).build());
     p_header.pack_end(&btn("folder-open-symbolic", "Show in Files", "win.reveal"));
     p_header.pack_end(&btn("edit-copy-symbolic", "Copy File", "win.copy"));
+    p_header.pack_end(&btn("view-fullscreen-symbolic", "Full Screen (F)", "win.fullscreen"));
     let favorite = btn("non-starred-symbolic", "Favorite", "win.favorite");
     p_header.pack_end(&favorite);
     let p_view = adw::ToolbarView::new();
@@ -339,6 +350,8 @@ pub fn build(app: &adw::Application) {
         ("Page_Down", "win.next"),
         ("e", "win.edit"),
         ("t", "win.edit"),
+        ("f", "win.fullscreen"),
+        ("F11", "win.fullscreen"),
     ] {
         keys.add_shortcut(gtk::Shortcut::new(gtk::ShortcutTrigger::parse_string(trigger), Some(gtk::NamedAction::new(action))));
     }
@@ -372,8 +385,48 @@ pub fn build(app: &adw::Application) {
     split.set_min_sidebar_width(230.0);
     split.set_max_sidebar_width(290.0);
 
+    // Full screen: just the video on black, a leave button that shows with the player's controls.
+    let full = gtk::Overlay::builder().css_classes(["player-video"]).focusable(true).build();
+    let leave = gtk::Button::builder().icon_name("view-restore-symbolic").tooltip_text("Leave Full Screen (Esc)").action_name("win.fullscreen").css_classes(["osd", "circular"]).build();
+    let leave_reveal = gtk::Revealer::builder().child(&leave).transition_type(gtk::RevealerTransitionType::Crossfade).halign(gtk::Align::End).valign(gtk::Align::Start).margin_top(18).margin_end(18).build();
+    full.add_overlay(&leave_reveal);
+    let full_keys = gtk::ShortcutController::new();
+    for (trigger, action) in [
+        ("Escape", "win.fullscreen"),
+        ("f", "win.fullscreen"),
+        ("F11", "win.fullscreen"),
+        ("space", "win.play-pause"),
+        ("k", "win.play-pause"),
+        ("Left", "win.seek-back"),
+        ("Right", "win.seek-forward"),
+        ("Page_Up", "win.prev"),
+        ("Page_Down", "win.next"),
+    ] {
+        full_keys.add_shortcut(gtk::Shortcut::new(gtk::ShortcutTrigger::parse_string(trigger), Some(gtk::NamedAction::new(action))));
+    }
+    full.add_controller(full_keys);
+    // The leave button shows while the mouse moves, like the player's own controls.
+    let hide_at: Rc<RefCell<Option<glib::SourceId>>> = Rc::default();
+    let motion = gtk::EventControllerMotion::new();
+    let (r, hide) = (leave_reveal.clone(), hide_at.clone());
+    motion.connect_motion(move |_, _, _| {
+        r.set_reveal_child(true);
+        if let Some(id) = hide.take() {
+            id.remove();
+        }
+        let (r2, h2) = (r.clone(), hide.clone());
+        *hide.borrow_mut() = Some(glib::timeout_add_local_once(std::time::Duration::from_millis(2500), move || {
+            h2.take();
+            r2.set_reveal_child(false);
+        }));
+    });
+    full.add_controller(motion);
+    let screens = gtk::Stack::builder().transition_type(gtk::StackTransitionType::Crossfade).transition_duration(150).build();
+    screens.add_named(&split, Some("main"));
+    screens.add_named(&full, Some("full"));
+
     let toasts = adw::ToastOverlay::new();
-    toasts.set_child(Some(&split));
+    toasts.set_child(Some(&screens));
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("Clips")
@@ -427,11 +480,12 @@ pub fn build(app: &adw::Application) {
         stack,
         search: search.clone(),
         toasts,
-        player: Player { page: p_page, video, title: p_title, meta: p_meta, favorite },
+        player: Player { page: p_page, video: video.clone(), frame: p_box, screens, full, title: p_title, meta: p_meta, favorite },
         folders_refresh: RefCell::new(None),
         replay_icon,
         replay_label,
         editor,
+        seek_target: std::cell::Cell::new(0),
         recorder_apply: RefCell::new(None),
     });
     *late.borrow_mut() = Some(Rc::downgrade(&ui));
@@ -481,9 +535,27 @@ pub fn build(app: &adw::Application) {
             u.split.set_show_content(true);
         }
     });
+    // Double-click the video: full screen and back.
+    let dbl = gtk::GestureClick::new();
+    dbl.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let u = Rc::downgrade(&ui);
+    dbl.connect_pressed(move |_, n, _, _| {
+        if let (2, Some(u)) = (n, u.upgrade()) {
+            u.toggle_fullscreen();
+        }
+    });
+    video.add_controller(dbl);
+    // Leaving full screen another way (the window manager) restores the page.
+    let u = Rc::downgrade(&ui);
+    window.connect_fullscreened_notify(move |w| {
+        if let (false, Some(u)) = (w.is_fullscreen(), u.upgrade()) {
+            u.set_fullscreen(false);
+        }
+    });
     let u = ui.clone();
     nav.connect_popped(move |_, page| {
         if page == &u.player.page {
+            u.set_fullscreen(false);
             crate::media::set_file(&u.player.video, None);
             u.state.borrow_mut().current = None;
         }
@@ -595,6 +667,14 @@ impl Ui {
         simple("set-game", |u| u.set_game());
         simple("hide", |u| u.toggle_hidden());
         simple("trash", |u| u.trash());
+        simple("fullscreen", |u| u.toggle_fullscreen());
+        simple("play-pause", |u| {
+            if let Some(m) = u.player.video.media_stream() {
+                m.set_playing(!m.is_playing());
+            }
+        });
+        simple("seek-back", |u| u.seek_by(-5.0));
+        simple("seek-forward", |u| u.seek_by(5.0));
         simple("prev", |u| u.step(-1));
         simple("next", |u| u.step(1));
 
@@ -915,6 +995,46 @@ impl Ui {
 
     fn current(&self) -> Option<ClipObject> {
         self.state.borrow().current.clone()
+    }
+
+    fn is_fullscreen_video(&self) -> bool {
+        self.player.video.parent().as_ref() == Some(self.player.full.upcast_ref())
+    }
+
+    fn toggle_fullscreen(&self) {
+        self.set_fullscreen(!self.is_fullscreen_video());
+    }
+
+    /// Show the playing clip on the whole screen, or back on its page.
+    fn set_fullscreen(&self, on: bool) {
+        let (p, v) = (&self.player, &self.player.video);
+        if on == self.is_fullscreen_video() || (on && self.nav.visible_page().as_ref() != Some(&p.page)) {
+            return;
+        }
+        if on {
+            p.frame.remove(v);
+            p.full.set_child(Some(v));
+            p.screens.set_visible_child_name("full");
+            self.window.fullscreen();
+            p.full.grab_focus();
+        } else {
+            p.full.set_child(None::<&gtk::Widget>);
+            p.frame.prepend(v);
+            p.screens.set_visible_child_name("main");
+            if self.window.is_fullscreen() {
+                self.window.unfullscreen();
+            }
+            v.grab_focus();
+        }
+    }
+
+    fn seek_by(&self, secs: f64) {
+        if let Some(m) = self.player.video.media_stream().filter(|m| m.is_seekable()) {
+            let from = if m.is_seeking() { self.seek_target.get() } else { m.timestamp() };
+            let to = (from + (secs * 1e6) as i64).clamp(0, m.duration().max(0));
+            self.seek_target.set(to);
+            m.seek(to);
+        }
     }
 
     fn step(&self, delta: i32) {

@@ -53,6 +53,7 @@ gridview.clip-grid > child:hover .thumb {
 .indexing { font-size: 12px; opacity: 0.6; font-feature-settings: "tnum"; }
 
 .player-video { background: black; }
+.player-video:focus-visible { outline: none; }
 .player-info { padding: 16px 26px 20px 26px; }
 .player-title { font-size: 21px; font-weight: 800; }
 .drag-grip {
