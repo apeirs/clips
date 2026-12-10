@@ -36,6 +36,8 @@ struct VideoRing {
     caps: Option<gst::Caps>,
     packets: VecDeque<Packet>,
     last: Option<Instant>,
+    /// Frames were dropped: the next one kept has to be a keyframe.
+    need_key: bool,
 }
 
 struct Track {
@@ -216,7 +218,9 @@ fn video_pipeline(s: &Arc<Shared>, enc_name: &str, gpu_memory: bool) -> Option<g
     let f1 = element("capsfilter", &[])?;
     f1.set_property("caps", &rate);
     // Some screens deliver pictures off the frame grid, even out of order; this keeps the file at a steady rate.
-    let steady = element("videorate", &[])?;
+    // A capture restarts on a clock that has run for hours: begin at its first picture, and leave long
+    // gaps (the PC slept) alone, instead of making up a picture for every moment in between.
+    let steady = element("videorate", &[("skip-to-first", "true".into()), ("max-duplication-time", "1000000000".into())])?;
     let q = element("queue", &[("max-size-buffers", "3".into()), ("max-size-bytes", "0".into()), ("max-size-time", "0".into()), ("leaky", "downstream".into())])?;
     let conv = element("d3d11convert", &[])?;
     let nv12 = gst::Caps::builder("video/x-raw").features(["memory:D3D11Memory"]).field("format", "NV12").build();
@@ -254,9 +258,16 @@ fn video_pipeline(s: &Arc<Shared>, enc_name: &str, gpu_memory: bool) -> Option<g
                 if v.caps.as_ref().is_some_and(|c| c != &caps) {
                     v.packets.clear();
                 }
-                if v.packets.is_empty() && !key {
+                // Time only moves forward: an older frame would sit in the middle of the buffer, past the
+                // trimming below, which looks at the front.
+                if v.packets.back().is_some_and(|p| rt < p.rt) {
+                    v.need_key = true;
                     return Ok(gst::FlowSuccess::Ok);
                 }
+                if (v.packets.is_empty() || v.need_key) && !key {
+                    return Ok(gst::FlowSuccess::Ok);
+                }
+                v.need_key = false;
                 v.caps = Some(caps);
                 v.last = Some(Instant::now());
                 if let Some(r) = s.recording.lock().unwrap().as_ref() {
@@ -396,7 +407,9 @@ fn audio_pipeline(s: &Arc<Shared>, i: usize, pids: &[u32]) -> Option<gst::Pipeli
             if pids.is_empty() {
                 return None;
             }
-            let mix = element("audiomixer", &[])?;
+            // Its first sound is when it starts. By default that is the clock's zero: a mix restarted hours
+            // into Instant Replay put out hours of silence at once (about 1 GB of memory per hour).
+            let mix = element("audiomixer", &[("start-time-selection", "first".into())])?;
             p.add(&mix).ok()?;
             for pid in pids {
                 let chain = [loopback("include-process-tree", *pid)?, element("audioconvert", &[])?, element("audioresample", &[])?];
@@ -428,6 +441,10 @@ fn audio_pipeline(s: &Arc<Shared>, i: usize, pids: &[u32]) -> Option<gst::Pipeli
                 let Some(rt) = seg.and_then(|g| g.to_running_time(buf.pts())).map(|t| t.nseconds()) else { return Ok(gst::FlowSuccess::Ok) };
                 let t = &s.tracks[i];
                 let mut ring = t.ring.lock().unwrap();
+                // As with frames; a little overlap between chunks is normal.
+                if ring.back().is_some_and(|(last, _)| rt + 100_000_000 < *last) {
+                    return Ok(gst::FlowSuccess::Ok);
+                }
                 if let Some(f) = t.rec.lock().unwrap().as_mut() {
                     f.push(rt, &buf);
                 }
@@ -509,11 +526,21 @@ fn watch(s: Arc<Shared>) {
                 next_video_try = Instant::now() + Duration::from_secs(5);
             }
         }
+        let pause = Instant::now();
         for _ in 0..10 {
             if s.stop.load(Ordering::Relaxed) {
                 return;
             }
             std::thread::sleep(Duration::from_millis(100));
+        }
+        // One second took far longer: the PC slept. Start every capture afresh.
+        if pause.elapsed() > Duration::from_secs(15) {
+            eprintln!("capture: restarting after sleep");
+            stop_pipeline(s.video_pipe.lock().unwrap().take());
+            s.video.lock().unwrap().last = None;
+            for t in &s.tracks {
+                stop_pipeline(t.pipeline.lock().unwrap().take());
+            }
         }
     }
 }
@@ -719,5 +746,70 @@ impl Engine {
         for t in &self.shared.tracks {
             stop_pipeline(t.pipeline.lock().unwrap().take());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A capture that restarts long after Instant Replay started (screen unlocked, another app makes
+    /// sound) must carry on from now, not make up everything since the start.
+    #[test]
+    #[ignore = "needs Windows, a GPU and an app with sound open"]
+    fn restart_after_hours() {
+        gst::init().unwrap();
+        std::env::set_var("CLIPS_TEST_SCREEN", "1");
+        let uptime = std::env::var("CLIPS_TEST_UPTIME").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(30 * 60) * 1_000_000_000;
+        // A clock of its own, set ahead, so the test does not depend on how long this PC has been on.
+        let clock: gst::Clock = gst::glib::Object::new::<gst::SystemClock>().upcast();
+        let base = clock.time();
+        clock.set_calibration(base, base + gst::ClockTime::from_nseconds(uptime), 1, 1);
+        let s = Arc::new(Shared {
+            clock,
+            base,
+            keep: 20_000_000_000,
+            fps: 120,
+            kbps: 25000,
+            encoder: Mutex::new(None),
+            video: Mutex::default(),
+            video_pipe: Mutex::new(None),
+            tracks: vec![Track {
+                source: Source::Desktop { except: vec!["Discord".into(), "Spotify".into()] },
+                ring: Mutex::default(),
+                pipeline: Mutex::new(None),
+                pids: Mutex::default(),
+                rec: Mutex::new(None),
+            }],
+            recording: Mutex::new(None),
+            stop: AtomicBool::new(false),
+            video_error: Mutex::new(None),
+            frames: AtomicU64::new(0),
+            captured: AtomicU64::new(0),
+        });
+        let began = now_rt(&s);
+        // What was captured before the restart.
+        s.video.lock().unwrap().packets.push_back(Packet { rt: began, buf: gst::Buffer::new(), key: true });
+        s.tracks[0].ring.lock().unwrap().push_back((began, gst::Buffer::new()));
+        check_track(&s, 0);
+        println!("sound captured from {} programs", s.tracks[0].pids.lock().unwrap().len());
+        println!("video: {:?}", start_video(&s));
+        for _ in 0..std::env::var("CLIPS_TEST_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(8u32) {
+            std::thread::sleep(Duration::from_secs(1));
+            let a = s.tracks[0].ring.lock().unwrap();
+            let old: Vec<u64> = a.iter().map(|(rt, _)| *rt / 1_000_000_000).filter(|t| *t < began / 1_000_000_000).collect();
+            println!("sound: {} chunks, {} from before: {:?} to {:?} s of {}", a.len(), old.len(), old.iter().min(), old.iter().max(), began / 1_000_000_000);
+        }
+        stop_pipeline(s.video_pipe.lock().unwrap().take());
+        stop_pipeline(s.tracks[0].pipeline.lock().unwrap().take());
+        let secs = (now_rt(&s) - began) as f64 / 1e9;
+        let v = s.video.lock().unwrap();
+        let a = s.tracks[0].ring.lock().unwrap();
+        let sound: usize = a.iter().map(|(_, b)| b.size()).sum();
+        let (vold, aold) = (v.packets.iter().filter(|p| p.rt < began).count(), a.iter().filter(|(rt, _)| *rt < began).count());
+        println!("{secs:.1} s: {} frames kept ({vold} from before), {} encoded; sound {} chunks ({aold} from before), {:.0} MB", v.packets.len(), s.frames.load(Ordering::Relaxed), a.len(), sound as f64 / 1e6);
+        assert_eq!((vold, aold), (0, 0), "made-up frames or sound from before the restart");
+        let last = v.packets.back().unwrap().rt;
+        assert!(v.packets.len() > 100 && last > began + 5_000_000_000, "the restarted capture doesn't record");
     }
 }
