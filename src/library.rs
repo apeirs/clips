@@ -39,6 +39,21 @@ pub struct Meta {
     /// Game chosen by the user; overrides detection.
     #[serde(default)]
     pub game: Option<String>,
+    /// What the editor did to the clip; None when it is as recorded. The file itself never changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit: Option<Edit>,
+}
+
+/// A clip's saved edit: its cuts, the clips joined onto it and its audio mix.
+#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
+pub struct Edit {
+    #[serde(default)]
+    pub joined: Vec<PathBuf>,
+    /// (file, start, end) in order; file 0 is the clip, the rest are `joined`.
+    pub pieces: Vec<(usize, f64, f64)>,
+    /// (volume, muted) per audio track.
+    #[serde(default)]
+    pub sound: Vec<(f64, bool)>,
 }
 
 #[derive(Serialize, Deserialize, Default)]

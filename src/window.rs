@@ -192,8 +192,10 @@ pub fn build(app: &adw::Application) {
     let sorted = gtk::SortListModel::new(Some(filtered), Some(sorter.clone()));
 
     // ---- grid
+    let late: Rc<RefCell<Option<std::rc::Weak<Ui>>>> = Rc::new(RefCell::new(None));
     let factory = gtk::SignalListItemFactory::new();
-    factory.connect_setup(|_, item| {
+    let l = late.clone();
+    factory.connect_setup(move |_, item| {
         let item = item.downcast_ref::<gtk::ListItem>().unwrap();
         let picture = gtk::Picture::builder().content_fit(gtk::ContentFit::Cover).can_shrink(true).build();
         let badge = gtk::Label::builder().halign(gtk::Align::End).valign(gtk::Align::End).margin_end(8).margin_bottom(8).css_classes(["badge"]).build();
@@ -223,6 +225,17 @@ pub fn build(app: &adw::Application) {
         // Drag a card into Discord, a chat or a folder to share the file.
         let li = item.downgrade();
         crate::export::add_file_drag(&card, move || li.upgrade()?.item().and_downcast::<ClipObject>().map(|c| PathBuf::from(c.path())));
+        let click = gtk::GestureClick::builder().button(gdk::BUTTON_SECONDARY).build();
+        let (li, l) = (item.downgrade(), l.clone());
+        click.connect_pressed(move |g, _, x, y| {
+            let clip = li.upgrade().and_then(|i| i.item()).and_downcast::<ClipObject>();
+            let ui = l.borrow().as_ref().and_then(|w| w.upgrade());
+            if let (Some(card), Some(c), Some(u)) = (g.widget(), clip, ui) {
+                g.set_state(gtk::EventSequenceState::Claimed);
+                u.clip_menu(&card, &c, x, y);
+            }
+        });
+        card.add_controller(click);
         let e = item.property_expression("item");
         e.chain_property::<ClipObject>("thumb-file").bind(&picture, "file", gtk::Widget::NONE);
         e.chain_property::<ClipObject>("duration-text").bind(&badge, "label", gtk::Widget::NONE);
@@ -456,7 +469,6 @@ pub fn build(app: &adw::Application) {
         s.store.export = es.borrow().clone();
         s.store.save();
     });
-    let late: Rc<RefCell<Option<std::rc::Weak<Ui>>>> = Rc::new(RefCell::new(None));
     let l = late.clone();
     let on_export: Rc<dyn Fn(PathBuf)> = Rc::new(move |path| {
         if let Some(u) = l.borrow().as_ref().and_then(|w| w.upgrade()) {
@@ -470,7 +482,15 @@ pub fn build(app: &adw::Application) {
             u.scan();
         }
     });
-    let editor = Editor::new(export_settings, save_export, on_export);
+    let st = state.clone();
+    let on_edit: Rc<dyn Fn(&Path, Option<library::Edit>)> = Rc::new(move |path, edit| {
+        let mut s = st.borrow_mut();
+        if let Some(m) = s.store.clips.get_mut(path.to_string_lossy().as_ref()) {
+            m.edit = edit;
+            s.store.save();
+        }
+    });
+    let editor = Editor::new(export_settings, save_export, on_export, on_edit);
 
     let ui = Rc::new(Ui {
         state,
@@ -584,6 +604,7 @@ pub fn build(app: &adw::Application) {
     });
     let u = ui.clone();
     window.connect_close_request(move |w| {
+        u.editor.save_edit();
         let mut s = u.state.borrow_mut();
         s.store.window = Some((w.default_width(), w.default_height(), w.is_maximized()));
         s.store.save();
@@ -823,6 +844,7 @@ impl Ui {
                     m.favorite = old.favorite;
                     m.hidden = old.hidden;
                     m.game = old.game.clone();
+                    m.edit = old.edit.clone();
                 } else if let Some(g) = s.pending_games.remove(&path) {
                     m.game = Some(g);
                 }
@@ -976,6 +998,51 @@ impl Ui {
         if idx == 0 {
             self.filter.changed(gtk::FilterChange::Different);
         }
+    }
+
+    /// The right-click menu of a card in the library: what the clip's page offers, without opening it.
+    fn clip_menu(&self, card: &gtk::Widget, c: &ClipObject, x: f64, y: f64) {
+        // The actions work on the current clip.
+        self.state.borrow_mut().current = Some(c.clone());
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let menu = gtk::Popover::builder().child(&list).has_arrow(false).halign(gtk::Align::Start).css_classes(["menu", "clip-menu"]).build();
+        let item = |icon: &str, label: &str, action: &str| {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+            row.append(&gtk::Image::from_icon_name(icon));
+            row.append(&gtk::Label::new(Some(label)));
+            let b = gtk::Button::builder().child(&row).css_classes(["flat"]).build();
+            let (m, action) = (menu.clone(), action.to_string());
+            b.connect_clicked(move |b| {
+                let _ = b.activate_action(&action, None);
+                m.popdown();
+            });
+            list.append(&b);
+            b
+        };
+        if c.favorite() {
+            item("starred-symbolic", "Remove From Favorites", "win.favorite");
+        } else {
+            item("non-starred-symbolic", "Add to Favorites", "win.favorite");
+        }
+        item("document-edit-symbolic", "Edit", "win.edit");
+        item("edit-copy-symbolic", "Copy", "win.copy");
+        item("folder-open-symbolic", "Show in Folder", "win.reveal");
+        item("applications-games-symbolic", "Set Game…", "win.set-game");
+        if c.hidden() {
+            item("view-reveal-symbolic", "Show in Library", "win.hide");
+        } else {
+            item("view-conceal-symbolic", "Hide From Library", "win.hide");
+        }
+        list.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        item("user-trash-symbolic", "Delete", "win.trash").add_css_class("delete");
+        menu.set_parent(card);
+        menu.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        menu.connect_closed(|m| {
+            // After the click that closed it is through.
+            let m = m.clone();
+            glib::idle_add_local_once(move || m.unparent());
+        });
+        menu.popup();
     }
 
     // ---- player
@@ -1703,7 +1770,8 @@ impl Ui {
         let game = c.game();
         let name = if game.is_empty() || title.contains(&game) { title } else { format!("{game} {title}") };
         let name = name.replace(':', ".").replace([',', '/', '\\'], "").replace("  ", " ");
-        self.editor.open(&[PathBuf::from(c.path())], &name, &game);
+        let edit = self.state.borrow().store.clips.get(&c.path()).and_then(|m| m.edit.clone());
+        self.editor.open(Path::new(&c.path()), &name, &game, edit.as_ref());
         self.state.borrow_mut().edit_game = game;
         self.nav.push(&self.editor.page);
         if export {
@@ -1738,7 +1806,7 @@ impl Ui {
             if let Some(file) = std::env::var_os("CLIPS_EDIT_FILE") {
                 let path = PathBuf::from(file);
                 let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                u.editor.open(&[path], &stem, &std::env::var("CLIPS_EDIT_GAME").unwrap_or_default());
+                u.editor.open(&path, &stem, &std::env::var("CLIPS_EDIT_GAME").unwrap_or_default(), None);
                 u.nav.push(&u.editor.page);
                 if std::env::var_os("CLIPS_EXPORT").is_some() {
                     u.editor.export();

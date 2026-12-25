@@ -4,7 +4,7 @@ A native GTK4 / libadwaita clip library, instant-replay recorder and clip editor
 ARM64), written in Rust.
 
 - **Library**: every game clip in your folders, grouped by game, sorted by date, name, duration, size or game,
-  with search, favorites and hiding. Dates come from file names (SteelSeries, GPU Screen Recorder, NVIDIA, OBS,
+  with search, favorites and hiding. Right-click a clip to favorite, edit, copy, hide or delete it. Dates come from file names (SteelSeries, GPU Screen Recorder, NVIDIA, OBS,
   Roblox patterns), else from the file time. Games come from the file name, the folder, or "Set Game…".
 - **Instant replay**: keeps the last moments of your screen in memory (any length from 5 s to an hour, any
   frame rate from 10 to 240 fps, a quality preset or your own bitrate; Settings shows the memory it takes) with
@@ -18,6 +18,8 @@ ARM64), written in Rust.
 - **Editor**: split a clip into pieces, trim pieces with handles (cut-off footage stays visible, dimmed, so you
   can drag it back in), delete or reorder them, join other clips onto
   the end (button or drag and drop), and mix the audio tracks with live preview. Undo and redo for every cut.
+  Cuts and volumes are saved per clip and are there again next time; the file itself never changes, and Revert
+  brings back the original.
 - **Export**: MP4 (H.264, HEVC, AV1), WebM (VP9), MKV, MOV, GIF, MP3, M4A or WAV; resolution, frame rate,
   quality or a target file size (two-pass, e.g. 10 MB for Discord), encoding speed, mixed or separate audio
   tracks, audio bitrate, loudness normalization, fades, file name and folder. Each has presets and "Custom" for

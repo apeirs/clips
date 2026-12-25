@@ -47,6 +47,10 @@ gridview.clip-grid > child:hover .thumb {
 .card-title { font-weight: 600; font-size: 14px; margin-top: 10px; }
 .card-sub { font-size: 12.5px; opacity: 0.58; margin-top: 1px; }
 
+.clip-menu button { padding: 6px 12px; min-height: 22px; border-radius: 8px; font-weight: normal; }
+.clip-menu button.delete { color: #ff4d4d; }
+.clip-menu button.delete:hover, .clip-menu button.delete:focus-visible { background: alpha(#ff4d4d, 0.18); }
+
 .navigation-sidebar row { min-height: 34px; border-radius: 8px; }
 .sidebar-heading { font-size: 12px; font-weight: 700; opacity: 0.5; margin: 16px 8px 4px 8px; }
 .count { font-size: 12px; opacity: 0.45; font-feature-settings: "tnum"; }
