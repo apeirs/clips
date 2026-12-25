@@ -3,6 +3,7 @@
 //! or turning it down is heard right away.
 
 use crate::export::{self, Job, Segment, Source, Track};
+use crate::library::Edit;
 use adw::prelude::*;
 use gst::prelude::*;
 use gstreamer as gst;
@@ -13,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const PAD: f64 = 14.0;
 const GAP: f64 = 4.0;
@@ -94,6 +95,38 @@ pub struct Editor {
     settings: Rc<RefCell<export::Settings>>,
     save_settings: Rc<dyn Fn()>,
     on_export: Rc<dyn Fn(PathBuf)>,
+    /// Saves the edit of a clip (None: back to the original).
+    on_edit: Rc<dyn Fn(&Path, Option<Edit>)>,
+    /// When the edit last changed, until it is saved.
+    unsaved: Cell<Option<Instant>>,
+    revert_btn: gtk::Button,
+}
+
+/// The edit to remember for the clip `sources[0]`, or None if nothing differs from the original.
+fn to_edit(sources: &[Source], segs: &[Segment], tracks: &[Track]) -> Option<Edit> {
+    let first = sources.first()?;
+    // Joined clips that were cut out again are left behind.
+    let used: Vec<usize> = (0..sources.len()).filter(|&i| i == 0 || segs.iter().any(|s| s.src == i)).collect();
+    let edit = Edit {
+        joined: used[1..].iter().map(|&i| sources[i].path.clone()).collect(),
+        pieces: segs.iter().filter_map(|s| Some((used.iter().position(|&u| u == s.src)?, s.start, s.end))).collect(),
+        sound: tracks.iter().map(|t| (t.volume, t.muted)).collect(),
+    };
+    let original = edit.pieces == [(0, 0.0, first.duration)] && edit.sound.iter().all(|s| *s == (1.0, false));
+    (!original).then_some(edit)
+}
+
+/// The pieces of a saved edit. `at` says which source each of its files is now (None: the file is gone).
+fn to_segments(edit: &Edit, at: &[Option<usize>], sources: &[Source]) -> Vec<Segment> {
+    edit.pieces
+        .iter()
+        .filter_map(|&(file, start, end)| {
+            let src = at.get(file).copied().flatten()?;
+            let dur = sources.get(src)?.duration;
+            let seg = Segment { src, start: start.clamp(0.0, dur), end: end.clamp(0.0, dur) };
+            (seg.len() > 0.05).then_some(seg)
+        })
+        .collect()
 }
 
 fn fmt_time(t: f64) -> String {
@@ -140,7 +173,7 @@ fn make_strip(src: &Path, duration: f64) -> Option<PathBuf> {
 }
 
 impl Editor {
-    pub fn new(settings: Rc<RefCell<export::Settings>>, save_settings: Rc<dyn Fn()>, on_export: Rc<dyn Fn(PathBuf)>) -> Rc<Editor> {
+    pub fn new(settings: Rc<RefCell<export::Settings>>, save_settings: Rc<dyn Fn()>, on_export: Rc<dyn Fn(PathBuf)>, on_edit: Rc<dyn Fn(&Path, Option<Edit>)>) -> Rc<Editor> {
         let picture = gtk::Picture::builder().content_fit(gtk::ContentFit::Contain).vexpand(true).hexpand(true).build();
         let preview = gtk::Box::new(gtk::Orientation::Vertical, 0);
         preview.add_css_class("editor-preview");
@@ -252,6 +285,8 @@ impl Editor {
         header.set_title_widget(Some(&title));
         header.pack_start(&gtk::Button::builder().icon_name("edit-undo-symbolic").tooltip_text("Undo (Ctrl+Z)").action_name("ed.undo").build());
         header.pack_start(&gtk::Button::builder().icon_name("edit-redo-symbolic").tooltip_text("Redo (Ctrl+Shift+Z)").action_name("ed.redo").build());
+        let revert_btn = gtk::Button::builder().icon_name("document-revert-symbolic").tooltip_text("Revert to Original").action_name("ed.revert").visible(false).build();
+        header.pack_start(&revert_btn);
         let export_btn = gtk::Button::builder().label("Export…").tooltip_text("Export (Ctrl+E)").action_name("ed.export").css_classes(["suggested-action"]).build();
         header.pack_end(&export_btn);
         header.pack_end(&gtk::Button::builder().icon_name("view-fullscreen-symbolic").tooltip_text("Full Screen (F)").action_name("win.fullscreen").build());
@@ -296,6 +331,9 @@ impl Editor {
             settings,
             save_settings,
             on_export,
+            on_edit,
+            unsaved: Cell::new(None),
+            revert_btn,
         });
 
         glib::spawn_future_local(async move {
@@ -326,6 +364,7 @@ impl Editor {
         ed.page.connect_hidden(move |_| {
             if let Some(ed) = w.upgrade() {
                 ed.stop();
+                ed.save_edit();
             }
         });
         ed
@@ -333,9 +372,10 @@ impl Editor {
 
     // ---- loading
 
-    /// Start editing `paths` joined in order; `name` seeds the export file name.
-    pub fn open(self: &Rc<Self>, paths: &[PathBuf], name: &str, game: &str) {
+    /// Start editing `path`, from its saved `edit` if it has one; `name` seeds the export file name.
+    pub fn open(self: &Rc<Self>, path: &Path, name: &str, game: &str, edit: Option<&Edit>) {
         self.stop();
+        self.save_edit();
         *self.game.borrow_mut() = game.to_string();
         self.sources.borrow_mut().clear();
         self.strips.borrow_mut().clear();
@@ -350,8 +390,88 @@ impl Editor {
         self.picture.set_paintable(None::<&gdk::Paintable>);
         *self.name.borrow_mut() = name.to_string();
         self.title.set_subtitle(name);
-        self.append(paths);
+        self.append(&[path.to_path_buf()]);
+        if let Some(e) = edit {
+            self.restore(e);
+        }
+        // Loading is not a change.
+        self.unsaved.set(None);
         self.seek(0.0, gst::SeekFlags::ACCURATE);
+    }
+
+    /// Put a saved edit back on the clip that is open.
+    fn restore(self: &Rc<Self>, edit: &Edit) {
+        if self.sources.borrow().is_empty() {
+            return;
+        }
+        let find = |p: &Path| self.sources.borrow().iter().position(|s| s.path == p);
+        let mut at = vec![Some(0)];
+        for p in &edit.joined {
+            if find(p).is_none() {
+                self.append(std::slice::from_ref(p));
+            }
+            at.push(find(p));
+        }
+        let segs = to_segments(edit, &at, &self.sources.borrow());
+        if !segs.is_empty() {
+            *self.segs.borrow_mut() = segs;
+        }
+        self.set_sound(&edit.sound);
+        self.changed();
+    }
+
+    fn set_sound(self: &Rc<Self>, sound: &[(f64, bool)]) {
+        for (t, &(volume, muted)) in self.tracks.borrow_mut().iter_mut().zip(sound) {
+            t.volume = volume.clamp(0.0, 2.0);
+            t.muted = muted;
+        }
+        for i in 0..self.tracks.borrow().len() {
+            self.apply_mix(i);
+        }
+        self.rebuild_mixer();
+    }
+
+    fn edit(&self) -> Option<Edit> {
+        to_edit(&self.sources.borrow(), &self.segs.borrow(), &self.tracks.borrow())
+    }
+
+    /// The edit changed: it is saved once it has settled (`tick`), or when the editor closes.
+    fn touch(&self) {
+        self.unsaved.set(Some(Instant::now()));
+        self.revert_btn.set_visible(self.edit().is_some());
+    }
+
+    pub fn save_edit(&self) {
+        if self.unsaved.take().is_none() {
+            return;
+        }
+        let path = self.sources.borrow().first().map(|s| s.path.clone());
+        if let Some(p) = path {
+            (self.on_edit)(&p, self.edit());
+        }
+    }
+
+    /// Drop every cut, joined clip and volume change.
+    fn revert(self: &Rc<Self>) {
+        let (Some(before), Some(first)) = (self.edit(), self.sources.borrow().first().cloned()) else { return };
+        self.snapshot();
+        *self.segs.borrow_mut() = vec![Segment { src: 0, start: 0.0, end: first.duration }];
+        let tracks = self.tracks.borrow().len();
+        self.set_sound(&vec![(1.0, false); tracks]);
+        self.selected.set(None);
+        self.changed();
+        self.seek(0.0, gst::SeekFlags::ACCURATE);
+        let toast = adw::Toast::builder().title("Back to the original clip").button_label("Undo").timeout(6).build();
+        let w = Rc::downgrade(self);
+        toast.connect_button_clicked(move |_| {
+            let Some(ed) = w.upgrade() else { return };
+            // Not if another clip was opened meanwhile.
+            if ed.sources.borrow().first().is_some_and(|s| s.path == first.path) {
+                ed.restore(&before);
+                ed.seek(0.0, gst::SeekFlags::ACCURATE);
+            }
+        });
+        self.toasts.add_toast(toast);
     }
 
     fn append(self: &Rc<Self>, paths: &[PathBuf]) -> usize {
@@ -483,6 +603,7 @@ impl Editor {
                 if let Some(ed) = w.upgrade() {
                     ed.tracks.borrow_mut()[i].muted = m;
                     ed.apply_mix(i);
+                    ed.touch();
                 }
             });
             let w = Rc::downgrade(self);
@@ -493,6 +614,7 @@ impl Editor {
                 if let Some(ed) = w.upgrade() {
                     ed.tracks.borrow_mut()[i].volume = v / 100.0;
                     ed.apply_mix(i);
+                    ed.touch();
                 }
             });
             row.append(&mute);
@@ -798,6 +920,9 @@ impl Editor {
     }
 
     fn tick(self: &Rc<Self>) {
+        if self.unsaved.get().is_some_and(|t| t.elapsed() > Duration::from_millis(500)) {
+            self.save_edit();
+        }
         if !self.playing.get() || self.pending.get().is_some() {
             return;
         }
@@ -834,6 +959,7 @@ impl Editor {
         self.pos.set(self.pos.get().min(self.total()));
         self.refresh_time();
         self.timeline.queue_draw();
+        self.touch();
     }
 
     fn split(self: &Rc<Self>) {
@@ -1281,6 +1407,7 @@ impl Editor {
         add("move-right", |e| e.move_piece(1));
         add("undo", |e| e.undo_redo(true));
         add("redo", |e| e.undo_redo(false));
+        add("revert", |e| e.revert());
         add("add", |e| e.add_clips());
         add("export", |e| e.export());
         add("back-1", |e| e.seek(e.pos.get() - 1.0, gst::SeekFlags::ACCURATE));
@@ -1354,5 +1481,41 @@ impl Editor {
                 ed.toggle_play();
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(name: &str, duration: f64) -> Source {
+        Source { path: name.into(), duration, width: 1920, height: 1080, fps: 60.0, audio: 2, audio_ids: vec![], audio_tags: vec![] }
+    }
+
+    fn track(volume: f64, muted: bool) -> Track {
+        Track { name: String::new(), volume, muted }
+    }
+
+    #[test]
+    fn an_untouched_clip_has_no_edit() {
+        let (src, seg) = ([source("a.mp4", 60.0)], [Segment { src: 0, start: 0.0, end: 60.0 }]);
+        assert_eq!(to_edit(&src, &seg, &[track(1.0, false), track(1.0, false)]), None);
+        assert!(to_edit(&src, &seg, &[track(1.0, false), track(0.4, false)]).is_some());
+        assert!(to_edit(&src, &[Segment { src: 0, start: 2.0, end: 60.0 }], &[track(1.0, false)]).is_some());
+    }
+
+    #[test]
+    fn edits_survive_the_library_file() {
+        // b was joined and cut out again; c stays.
+        let src = [source("a.mp4", 60.0), source("b.mp4", 9.0), source("c.mp4", 30.0)];
+        let segs = [Segment { src: 2, start: 1.0, end: 4.5 }, Segment { src: 0, start: 10.25, end: 20.0 }];
+        let edit = to_edit(&src, &segs, &[track(0.5, false), track(1.0, true)]).unwrap();
+        let edit: Edit = serde_json::from_str(&serde_json::to_string(&edit).unwrap()).unwrap();
+        assert_eq!(edit.joined, [PathBuf::from("c.mp4")]);
+        assert_eq!(edit.sound, [(0.5, false), (1.0, true)]);
+        let now = [source("a.mp4", 60.0), source("c.mp4", 30.0)];
+        assert_eq!(to_segments(&edit, &[Some(0), Some(1)], &now), [Segment { src: 1, ..segs[0] }, segs[1]]);
+        // The joined file is gone: the clip's own piece is still there.
+        assert_eq!(to_segments(&edit, &[Some(0), None], &now[..1]), [segs[1]]);
     }
 }
